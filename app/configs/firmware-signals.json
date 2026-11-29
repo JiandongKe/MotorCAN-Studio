@@ -1,0 +1,121 @@
+{
+  "signals": [
+    {
+      "id": "vbus",
+      "name": "曲线 1",
+      "can_id": "0x100",
+      "offset": 2,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#4DD8FF",
+      "dlc": 8
+    },
+    {
+      "id": "ia",
+      "name": "曲线 2",
+      "can_id": "0x100",
+      "offset": 4,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#FFB454",
+      "dlc": 8
+    },
+    {
+      "id": "ib",
+      "name": "曲线 3",
+      "can_id": "0x100",
+      "offset": 6,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#70D99A",
+      "dlc": 8
+    },
+    {
+      "id": "ic",
+      "name": "曲线 4",
+      "can_id": "0x101",
+      "offset": 2,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#C792EA",
+      "dlc": 8
+    },
+    {
+      "id": "frame2_2",
+      "name": "曲线 5",
+      "can_id": "0x101",
+      "offset": 4,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#F5778D",
+      "dlc": 8
+    },
+    {
+      "id": "frame2_3",
+      "name": "曲线 6",
+      "can_id": "0x101",
+      "offset": 6,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#A8C970",
+      "dlc": 8
+    },
+    {
+      "id": "frame3_1",
+      "name": "曲线 7",
+      "can_id": "0x102",
+      "offset": 2,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#6F9CF4",
+      "dlc": 8
+    },
+    {
+      "id": "frame3_2",
+      "name": "曲线 8",
+      "can_id": "0x102",
+      "offset": 4,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#ED93C5",
+      "dlc": 8
+    },
+    {
+      "id": "frame3_3",
+      "name": "曲线 9",
+      "can_id": "0x102",
+      "offset": 6,
+      "type": "int16",
+      "byte_order": "little",
+      "unit": "count",
+      "scale": 1,
+      "visible": true,
+      "color": "#54D6C7",
+      "dlc": 8
+    }
+  ]
+}

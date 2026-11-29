@@ -1,0 +1,19 @@
+MotorCAN Studio third-party notices
+
+This distribution uses Qt and Qt for Python (PySide6 Essentials and Shiboken6)
+under the GNU Lesser General Public License version 3. The copyright and
+license notices from the installed build dependencies are in this directory.
+Qt for Python and Qt source code for the corresponding versions is available at:
+https://download.qt.io/official_releases/QtForPython/
+https://download.qt.io/official_releases/qt/
+https://code.qt.io/cgit/pyside/pyside-setup.git/
+
+In this installation the Qt DLLs, Qt plugins and PySide/Shiboken extension
+modules are separate files below _internal. You may replace these files with
+ABI-compatible modified versions for your own use and reverse engineer this
+application as needed to debug those modifications. Close the application
+before replacing the libraries.
+
+PCAN drivers and PCANBasic.dll are provided separately by PEAK-System.
+https://www.peak-system.com/support/downloads/drivers/
+

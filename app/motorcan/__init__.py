@@ -1,0 +1,1 @@
+"""Motor CAN desktop application."""

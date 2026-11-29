@@ -1,0 +1,37 @@
+{
+  "parameters": [
+    {
+      "index": 32,
+      "name": "模拟参数 A",
+      "group": "边界测试",
+      "type": "int16",
+      "default": 0,
+      "minimum": -32768,
+      "maximum": 32767,
+      "description": "范围覆盖整个 int16",
+      "stored": true
+    },
+    {
+      "index": 16,
+      "name": "模拟参数 B",
+      "group": "边界测试",
+      "type": "int16",
+      "default": 32767,
+      "minimum": -32768,
+      "maximum": 32767,
+      "description": "范围覆盖整个 int16",
+      "stored": true
+    },
+    {
+      "index": 48,
+      "name": "模拟参数 C",
+      "group": "范围测试",
+      "type": "int16",
+      "default": 500,
+      "minimum": 10,
+      "maximum": 1000,
+      "description": "用于检查参数范围限制",
+      "stored": false
+    }
+  ]
+}

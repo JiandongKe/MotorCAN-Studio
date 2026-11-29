@@ -1,0 +1,36 @@
+# Python virtual environments and local dependencies
+/.venv/
+/venv/
+/.packages/
+
+# Build, test and installer output
+/.build/
+/build/
+/dist/
+/.test-tmp/
+/.pytest_cache/
+/.coverage
+/htmlcov/
+
+# Python caches
+__pycache__/
+*.py[cod]
+/.mypy_cache/
+/.ruff_cache/
+
+# Local runtime data and exports
+/logs/
+/records/
+/backups/
+/profiles/
+/exports/
+*.log
+
+# Local settings and Windows temporary files
+/.env
+/.env.local
+/.env.*.local
+Thumbs.db
+Desktop.ini
+~$*.docx
+~$*.xlsx

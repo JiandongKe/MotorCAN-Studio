@@ -1,0 +1,93 @@
+{
+  "parameters": [
+    {
+      "index": 0,
+      "name": "g_EEPInitFlag",
+      "group": "启动参数",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "EEPROM 初始化标志"
+    },
+    {
+      "index": 1,
+      "name": "g_BSP_PWMFreq_kHz",
+      "group": "PWM 配置",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "PWM 频率",
+      "unit": "kHz"
+    },
+    {
+      "index": 2,
+      "name": "g_BSP_ADC_CurAcqCyc",
+      "group": "ADC 配置",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "电流采样周期"
+    },
+    {
+      "index": 3,
+      "name": "g_BSP_ADC_ComAcqCycs",
+      "group": "ADC 配置",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "公共采样周期"
+    },
+    {
+      "index": 4,
+      "name": "g_BSP_ADC_MaxVol",
+      "group": "ADC 量程",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "电压采样满量程"
+    },
+    {
+      "index": 5,
+      "name": "g_BSP_ADC_MaxIa",
+      "group": "ADC 量程",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "A 相电流采样满量程"
+    },
+    {
+      "index": 6,
+      "name": "g_BSP_ADC_MaxIb",
+      "group": "ADC 量程",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "B 相电流采样满量程"
+    },
+    {
+      "index": 7,
+      "name": "g_BSP_ADC_MaxIc",
+      "group": "ADC 量程",
+      "type": "int16",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 32767,
+      "stored": true,
+      "description": "C 相电流采样满量程"
+    }
+  ]
+}
