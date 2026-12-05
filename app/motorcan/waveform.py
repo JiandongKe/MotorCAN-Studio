@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from .analysis_panel import AnalysisPanel
 from .config import load_signals, write_json
+from .motor_control import MotorControlPanel
 from .protocol import STEADY_IDS, STEADY_OFFSETS, STEADY_PERIOD
 from .theme import CHART_THEMES, FramedCheckBox, chart_curve_color, style_chart_axes
 from .wave_measure import PlotMeasurement, nearest_sample
@@ -67,26 +68,39 @@ class WavePage(QWidget):
         self.open_groups = set()
 
         layout = QVBoxLayout(self)
-        toolbar = QHBoxLayout()
+        self.view_tools = QWidget()
+        toolbar = QVBoxLayout(self.view_tools)
+        toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(4)
+        capture_tools = QHBoxLayout()
+        capture_tools.setSpacing(4)
         for name, title, action in (
             ("start", "开始采集", lambda: self.capture_requested.emit(True)),
             ("stop", "停止采集", lambda: self.capture_requested.emit(False)),
-            ("pause", "暂停显示", self._pause), ("resume", "恢复显示", self._resume),
+            ("pause", "暂停显示", self._toggle_display),
             ("clear", "清空", self._clear),
         ):
             button = QPushButton(title)
             setattr(self, name, button)
             button.clicked.connect(action)
-            toolbar.addWidget(button, alignment=Qt.AlignmentFlag.AlignTop)
-        self.view_tools = QWidget()
-        view_tools = QHBoxLayout(self.view_tools)
-        view_tools.setContentsMargins(0, 0, 0, 0)
+            capture_tools.addWidget(button)
+        self.auto = QCheckBox("自动滚动", checked=True)
+        self.auto.setToolTip("勾选后让所有绘图区恢复自动滚动")
+        self.auto.toggled.connect(self._set_follow)
+        self.window = QComboBox()
+        self.window.addItems(["1 s", "5 s", "10 s", "30 s", "60 s"])
+        self.window.setCurrentIndex(2)
+        self.window.currentIndexChanged.connect(self._window_changed)
+        capture_tools.addStretch()
+        capture_tools.addWidget(self.auto)
+        capture_tools.addWidget(self.window)
+        toolbar.addLayout(capture_tools)
+
+        view_tools = QHBoxLayout()
         view_tools.setSpacing(4)
-        view_tools.addStretch()
         self.mouse_modes = QButtonGroup(self)
+        self.mouse_modes.setExclusive(False)
         for mode, label, hint in (
-            (0, "平移", "拖动画面以平移，滚轮缩放"),
             (1, "框选缩放", "拖出矩形以放大该范围"),
             (2, "缩放 X", "框选或滚轮缩放，只调整时间轴"),
             (3, "缩放 Y", "框选或滚轮缩放，只调整纵轴"),
@@ -94,8 +108,7 @@ class WavePage(QWidget):
             button = QPushButton(label, checkable=True, objectName="plotMode", toolTip=hint)
             self.mouse_modes.addButton(button, mode)
             view_tools.addWidget(button)
-        self.mouse_modes.button(0).setChecked(True)
-        self.mouse_modes.idToggled.connect(self._mouse_mode)
+        self.mouse_modes.idClicked.connect(self._select_zoom)
         self.fit_x = QPushButton("适应 X 轴", toolTip="显示已勾选曲线的缓存时间范围，保持纵轴不变")
         self.fit_x.clicked.connect(lambda: self._fit(horizontal_only=True))
         view_tools.addWidget(self.fit_x)
@@ -105,33 +118,20 @@ class WavePage(QWidget):
         self.fit = QPushButton("全部数据", toolTip="缩放每个打开的绘图区以显示已勾选通道的全部缓存")
         self.fit.clicked.connect(lambda: self._fit())
         view_tools.addWidget(self.fit)
-        self.reset = QPushButton("恢复实时视图", toolTip="恢复时间窗口自动滚动和纵轴自动范围")
-        self.reset.clicked.connect(self._reset_view)
-        view_tools.addWidget(self.reset)
         self.cursor_button = QPushButton("十字游标", checkable=True, checked=True, objectName="plotCursor")
         self.cursor_button.toggled.connect(self._clear_cursor)
         view_tools.addWidget(self.cursor_button)
+        view_tools.addStretch()
+        toolbar.addLayout(view_tools)
+        # 窗口过窄时仅在绘图区内横向滚动，工具栏的最小宽度不传给分栏。
         self.tools_scroll = QScrollArea(objectName="waveTools")
         self.tools_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.tools_scroll.setWidgetResizable(True)
         self.tools_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.tools_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.tools_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.tools_scroll.setWidget(self.view_tools)
         self.tools_scroll.horizontalScrollBar().rangeChanged.connect(self._size_toolbar)
         self._size_toolbar()
-        toolbar.addWidget(self.tools_scroll, 1)
-
-        self.auto = QCheckBox("自动滚动", checked=True)
-        self.auto.setToolTip("勾选后让所有绘图区恢复自动滚动")
-        self.auto.toggled.connect(self._set_follow)
-        self.window = QComboBox()
-        self.window.addItems(["1 s", "5 s", "10 s", "30 s", "60 s"])
-        self.window.setCurrentIndex(2)
-        self.window.currentIndexChanged.connect(self._window_changed)
-        self.auto.setMinimumHeight(self.window.sizeHint().height())
-        toolbar.addWidget(self.auto, alignment=Qt.AlignmentFlag.AlignTop)
-        toolbar.addWidget(self.window, alignment=Qt.AlignmentFlag.AlignTop)
-
         self.cursor_hint = "双击曲线标记 A/B，双击空白恢复视图。"
         self.cursor = QLabel(self.cursor_hint)
         self.cursor.setTextFormat(Qt.TextFormat.PlainText)
@@ -174,13 +174,12 @@ class WavePage(QWidget):
         signal_layout.addWidget(self.search)
         signal_layout.addWidget(self.group_filter)
         settings_row = QHBoxLayout()
-        self.channel_count = QSpinBox(toolTip="有效连续通道数，断开后修改")
-        self.channel_count.setRange(1, 32)
-        self.fps = QComboBox(toolTip="绘图刷新目标")
+        self.fps = QComboBox(toolTip="每秒刷新波形画面的目标次数。60 FPS 更流畅，绘图开销也更高。")
         self.fps.addItem("30 FPS", 30)
         self.fps.addItem("60 FPS", 60)
-        settings_row.addWidget(QLabel("通道数"))
-        settings_row.addWidget(self.channel_count)
+        refresh_label = QLabel("刷新率")
+        refresh_label.setBuddy(self.fps)
+        settings_row.addWidget(refresh_label)
         settings_row.addWidget(self.fps)
         signal_layout.addLayout(settings_row)
         signal_layout.addLayout(bulk_actions)
@@ -258,35 +257,46 @@ class WavePage(QWidget):
         self.plot_panel.addWidget(self.empty_plot)
         self.plot_splitter = QSplitter(Qt.Orientation.Vertical)
         self.plot_splitter.addWidget(plot_container)
-        side = QGroupBox("快捷调试与分析")
+        side = QWidget()
         side_layout = QVBoxLayout(side)
-        side_layout.setContentsMargins(8, 10, 8, 8)
-        self.favorites = QComboBox()
-        side_layout.addWidget(self.favorites)
-        self.ram = QPushButton("RAM 在线调参 · 等待协议", enabled=False)
-        side_layout.addWidget(self.ram)
-        self.open_eeprom = QPushButton("打开 EEPROM 参数")
-        side_layout.addWidget(self.open_eeprom)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        self.motor = MotorControlPanel()
+        self.motor.status_message.connect(self.status_message)
+        side_layout.addWidget(self.motor)
+        analysis_section = QWidget()
+        analysis_layout = QVBoxLayout(analysis_section)
+        analysis_layout.setContentsMargins(0, 0, 0, 0)
         self.cursor_summary = QLabel(self.cursor_hint, objectName="muted", wordWrap=True)
         self.cursor_summary.setTextFormat(Qt.TextFormat.PlainText)
-        side_layout.addWidget(self.cursor_summary)
-        side_layout.addWidget(self.analysis)
+        analysis_layout.addWidget(self.cursor_summary)
+        analysis_layout.addWidget(self.analysis)
         self.analysis.results.setMaximumHeight(260)
-        side_layout.addWidget(self.analysis.results, 1)
-        side_layout.addStretch(1)
+        analysis_layout.addWidget(self.analysis.results, 1)
+        analysis_layout.addStretch(1)
+        analysis_scroll = QScrollArea()
+        analysis_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        analysis_scroll.setWidgetResizable(True)
+        analysis_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        analysis_scroll.setWidget(analysis_section)
+        analysis_scroll.setMinimumHeight(analysis_section.minimumSizeHint().height()
+                                         + analysis_scroll.horizontalScrollBar().sizeHint().height())
+        side_layout.addWidget(analysis_scroll, 1)
         self.plot_splitter.setCollapsible(0, False)
         self.plot_splitter.setStretchFactor(0, 2)
         self.plot_splitter.setStretchFactor(1, 1)
         chart_panel = QWidget()
         chart_layout = QVBoxLayout(chart_panel)
         chart_layout.setContentsMargins(0, 0, 0, 0)
+        chart_layout.setSpacing(4)
+        chart_layout.addWidget(self.tools_scroll)
         chart_layout.addWidget(self.plot_splitter, 1)
         splitter.addWidget(signal_group)
         splitter.addWidget(chart_panel)
         side_scroll = QScrollArea()
         side_scroll.setFrameShape(QFrame.Shape.NoFrame)
         side_scroll.setWidgetResizable(True)
-        side_scroll.setMinimumWidth(230)
+        side_scroll.setMinimumWidth(self.motor.minimumSizeHint().width()
+                                    + side_scroll.verticalScrollBar().sizeHint().width())
         side_scroll.setWidget(side)
         splitter.addWidget(side_scroll)
         splitter.setCollapsible(1, False)
@@ -296,7 +306,6 @@ class WavePage(QWidget):
         for button, panel in zip(self.panel_buttons, (signal_group, side_scroll)):
             button.toggled.connect(panel.setVisible)
         layout.addLayout(metrics)
-        layout.addLayout(toolbar)
         layout.addWidget(splitter, 1)
         layout.addWidget(self.cursor)
         self.capturing = False
@@ -411,7 +420,7 @@ class WavePage(QWidget):
             self._create_plot(group)
         if missing:
             self._style_background()
-            self._mouse_mode(self.mouse_modes.checkedId(), True)
+            self._apply_mouse_mode()
         self._sync_plot_groups()
         self._redraw()
 
@@ -726,14 +735,9 @@ class WavePage(QWidget):
             self._style_signal(self.signal_by_id[key])
 
     def _receive_visibility(self, *_):
-        available = []
-        for signal in self.signals:
-            item = self.items[signal.id]
-            shown = True
-            item.setHidden(not shown)
-            self.curves[signal.id].setVisible(shown and item.checkState(0) == Qt.CheckState.Checked)
-            if shown:
-                available.append(self.signal_by_id[signal.id])
+        available = tuple(self.signal_by_id.values())
+        for signal in available:
+            self.curves[signal.id].setVisible(self.items[signal.id].checkState(0) == Qt.CheckState.Checked)
         self.select_all.setEnabled(bool(available))
         self.deselect_all.setEnabled(bool(available))
         self._filter_signals()
@@ -822,7 +826,7 @@ class WavePage(QWidget):
             self.mouse_proxy = pg.SignalProxy(self.chart.scene().sigMouseMoved,
                                                rateLimit=30, slot=self._point)
         self._style_background()
-        self._mouse_mode(self.mouse_modes.checkedId(), True)
+        self._apply_mouse_mode()
         self._receive_visibility()
         self._set_layout(self.layout_choice.currentIndex())
         self._resume()
@@ -848,7 +852,7 @@ class WavePage(QWidget):
         if group not in self.plots:
             self._create_plot(group)
             self._style_background()
-            self._mouse_mode(self.mouse_modes.checkedId(), True)
+            self._apply_mouse_mode()
         curve = self.curves[key]
         self.plots[signal.plot].removeItem(curve)
         self.plots[group].addItem(curve)
@@ -883,18 +887,27 @@ class WavePage(QWidget):
         self.fit_x.setEnabled(bool(self.open_groups))
         self.fit_y.setEnabled(bool(self.open_groups))
         self.fit.setEnabled(bool(self.open_groups))
-        self.reset.setEnabled(bool(self.open_groups))
         self._clear_cursor()
 
-    def _mouse_mode(self, mode, checked):
-        if checked:
-            for plot in self.plots.values():
-                plot.vb.setMouseMode(pg.ViewBox.PanMode if mode == 0 else pg.ViewBox.RectMode)
-                plot.vb.setMouseEnabled(x=mode != 3, y=mode != 2)
+    def _select_zoom(self, mode):
+        # 允许取消当前缩放按钮，同时保证最多只有一个缩放模式生效。
+        for button in self.mouse_modes.buttons():
+            if self.mouse_modes.id(button) != mode:
+                button.setChecked(False)
+        self._apply_mouse_mode()
+
+    def _apply_mouse_mode(self):
+        mode = self.mouse_modes.checkedId()
+        for plot in self.plots.values():
+            plot.vb.setMouseMode(pg.ViewBox.PanMode if mode == -1 else pg.ViewBox.RectMode)
+            plot.vb.setMouseEnabled(x=mode != 3, y=mode != 2)
 
     def _set_follow(self, enabled):
+        if enabled:
+            self._reset_view()
+            return
         for group in self.open_groups:
-            self.following[group] = enabled
+            self.following[group] = False
         self._redraw()
 
     def _update_follow_checkbox(self):
@@ -903,19 +916,21 @@ class WavePage(QWidget):
         self.auto.blockSignals(False)
 
     def _manual_range(self, group, changed):
-        if changed[0] and group in self.open_groups:
+        if group in self.open_groups:
             x_range = tuple(self.plots[group].vb.targetRange()[0])
-            if x_range != self.follow_ranges.get(group):
+            x_changed = changed[0] and x_range != self.follow_ranges.get(group)
+            if x_changed or changed[1]:
                 linked = self.link_x.isChecked()
                 for affected in self.open_groups if linked else (group,):
                     self.following[affected] = False
-                if linked:
+                if linked and x_changed:
                     self._sync_x(group)
                 self._update_follow_checkbox()
         if not self.started:
             self._redraw()
 
     def _fit(self, *, horizontal_only=False):
+        self._select_zoom(-1)
         keys = self._visible()
         if self.store is None or not keys:
             return
@@ -960,6 +975,7 @@ class WavePage(QWidget):
         self._redraw()
 
     def _fit_y(self):
+        self._select_zoom(-1)
         keys = self._visible()
         if self.store is None or not keys:
             return
@@ -977,6 +993,12 @@ class WavePage(QWidget):
                     margin = max(0.001, abs(low) * 0.01)
                     low, high = low - margin, high + margin
                 plot.setYRange(low, high, padding=0)
+                self.following[group] = False
+        if self.link_x.isChecked() and any(not self.following[group] for group in self.open_groups):
+            for group in self.open_groups:
+                self.following[group] = False
+        self._update_follow_checkbox()
+        self._redraw()
 
     @staticmethod
     def _values_in_view(data, left, right):
@@ -994,6 +1016,7 @@ class WavePage(QWidget):
         return values[np.isfinite(values)]
 
     def _reset_view(self):
+        self._select_zoom(-1)
         for group in self.open_groups:
             self.following[group] = True
             self.plots[group].enableAutoRange(axis=pg.ViewBox.YAxis)
@@ -1114,10 +1137,22 @@ class WavePage(QWidget):
         if not self.started:
             self.analysis.fft_revision += 1
         self.started = True
+        self.paused_end = None
         self.frozen.clear()
         self._buttons()
         self._update_signal_values()
         self._refresh_analysis()
+
+    def start_live_view(self):
+        self._resume()
+        self._reset_view()
+
+    def _toggle_display(self):
+        if self.started:
+            self._pause()
+        else:
+            self._resume()
+            self._redraw()
 
     def _pause(self):
         self.analysis.fft_revision += 1
@@ -1132,11 +1167,11 @@ class WavePage(QWidget):
         self._refresh_analysis()
 
     def _buttons(self):
-        self.start.setEnabled(self.capture_available and not self.capturing)
+        self.start.setEnabled(self.capture_available)
         self.stop.setEnabled(self.capture_available and self.capturing)
         self.record.setEnabled(self.capture_available)
-        self.pause.setEnabled(self.store is not None and self.started)
-        self.resume.setEnabled(self.store is not None and not self.started)
+        self.pause.setEnabled(self.store is not None)
+        self.pause.setText("暂停显示" if self.started else "恢复显示")
 
     def _clear(self):
         if self.store is not None:

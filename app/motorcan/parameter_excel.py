@@ -98,15 +98,17 @@ def _read_rows(rows):
             if index in seen:
                 raise ValueError(f"索引 {index} 重复")
             raw = fields.get(value_column)
-            if raw is None or isinstance(raw, str) and not raw.strip():
-                raise ValueError(f"「{value_column}」为空，请补齐后重新导入")
-            target = input_integer(raw, INT16_MIN, INT16_MAX, value_column, signed=True)
             low = input_integer(fields.get("最小值") if fields.get("最小值") is not None else INT16_MIN,
                                 INT16_MIN, INT16_MAX, "最小值", signed=True)
             high = input_integer(fields.get("最大值") if fields.get("最大值") is not None else INT16_MAX,
                                  low, INT16_MAX, "最大值", signed=True)
-            default = input_integer(fields.get("默认值") if fields.get("默认值") is not None else target,
-                                    low, high, "默认值", signed=True)
+            target = None
+            if raw is not None and not (isinstance(raw, str) and not raw.strip()):
+                target = input_integer(raw, low, high, value_column, signed=True)
+            default = fields.get("默认值")
+            if default is None:
+                default = target if target is not None else min(high, max(low, 0))
+            default = input_integer(default, low, high, "默认值", signed=True)
             stored = fields.get("存储")
             if isinstance(stored, str):
                 stored = stored.strip()
@@ -119,7 +121,6 @@ def _read_rows(rows):
                 "description": fields.get("说明") or "", "unit": fields.get("单位") or "",
                 "stored": stored != "否",
             })
-            target = integer(target, spec.minimum, spec.maximum, value_column)
         except ValueError as error:
             raise ValueError(f"Excel 第 {line} 行：{error}") from error
         seen.add(index)

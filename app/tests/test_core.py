@@ -175,6 +175,24 @@ class CoreTests(unittest.TestCase):
         message, = transport.bus.send.call_args.args
         self.assertEqual((message.arbitration_id, message.dlc), (0x600, 8))
 
+    def test_pcan_monitor_transport_sends_classical_frames(self):
+        transport = PcanTransport.__new__(PcanTransport)
+        transport.bus = Mock()
+        for frame in (Frame(0, 0x800, False, 0, b"", "TX"),
+                      Frame(0, 0x600, False, 0, b"", "TX"),
+                      Frame(0, 0x222, False, 1, b"", "TX"),
+                      Frame(0, 0x222, False, 0, b"", "TX", "FD")):
+            with self.assertRaises(ValueError):
+                transport.send_raw(frame)
+        transport.bus.send.assert_not_called()
+        transport.send_raw(Frame(0, 0x222, False, 1, b"\x01", "TX"))
+        transport.send_raw(Frame(0, 0x12345, True, 4, b"", "TX", "远程"))
+        standard, extended = (call.args[0] for call in transport.bus.send.call_args_list)
+        self.assertEqual((standard.arbitration_id, bytes(standard.data)), (0x222, b"\x01"))
+        self.assertFalse(standard.is_extended_id)
+        self.assertEqual((extended.arbitration_id, extended.dlc), (0x12345, 4))
+        self.assertTrue(extended.is_extended_id and extended.is_remote_frame)
+
     def test_bounded_history(self):
         store = SampleStore(profile()[0], capacity=3)
         for i in range(9):

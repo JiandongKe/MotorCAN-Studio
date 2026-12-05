@@ -35,9 +35,10 @@ app = QApplication([])
 app.setStyle("Fusion")
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
-    window = MainWindow(QSettings(str(base/'review.ini'),QSettings.Format.IniFormat))
+    settings = QSettings(str(base/'review.ini'),QSettings.Format.IniFormat)
+    settings.setValue("sim/channel_count", args.count)
+    window = MainWindow(settings)
     assert window.mode == 'sim'
-    window.wave.channel_count.setValue(args.count)
     window.wave.fps.setCurrentIndex(int(args.fps == 60))
     window.wave.window.setCurrentIndex(4)
     # Match nominal frame load despite using 3 channels per frame.

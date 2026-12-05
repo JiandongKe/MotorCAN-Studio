@@ -13,13 +13,14 @@ from can_flash import (
 )
 
 from .eeprom import EepromQueue
-from .protocol import EepromCodec, Frame, STEADY_IDS, STEADY_OFFSETS, WaveDecoder
+from .motor_command import MotorCommand
+from .protocol import EepromCodec, Frame, STEADY_IDS, STEADY_OFFSETS, WaveDecoder, validate_monitor_frame
 from .samples import SampleStore
 from .recording import CsvRecorder, TRACE_HEADER, WAVE_HEADER, trace_values, wave_values
 from .transport import PcanTransport, Simulator
 from .boot_simulator import BootSimulator
 from .wave_sequence import WaveSequences
-from .wire import DLC, SIM_DIAGNOSTIC, WAVE_ENDIAN, WAVE_IDS
+from .wire import DLC, WAVE_ENDIAN, WAVE_IDS
 
 
 MAX_MONITOR_IDS = 4096
@@ -60,6 +61,8 @@ class Session(Thread):
         self.driver_message = ""
         self.raw_cycles = {}
         self.raw_counts = {}
+        self.motor_request = None
+        self.motor_clear_high = False
         self.simulated_rate = simulated_rate
         self.capturing = True
         self.recorders = {}
@@ -71,6 +74,15 @@ class Session(Thread):
     def enqueue(self, command, data):
         if self.flash_pending.is_set():
             raise RuntimeError("固件烧录已排队或正在执行，其他操作已拒绝")
+        if command == "motor":
+            if self.mode != "pcan" or self.stop_requested.is_set():
+                raise RuntimeError("电机控制需要可用的真实 PCAN 连接")
+            with self.lock:
+                if self.motor_request is not None and not data[2]:
+                    raise RuntimeError("已有待发送的电机指令")
+                # 停机覆盖尚未发送的电机指令，防止停机后又发出旧的运行请求。
+                self.motor_request = data
+            return
         if command == "flash":
             self.flash_pending.set()
         try:
@@ -100,18 +112,14 @@ class Session(Thread):
             return self.raw_counts.copy(), set(self.raw_cycles)
 
     def _check_raw(self, frame):
-        if self.mode != "sim":
-            raise ValueError("普通发送仅支持模拟模式，暂无确认可用的真实诊断 ID")
-        if (frame.key != (SIM_DIAGNOSTIC, False) or frame.direction != "TX"
-                or not frame.valid_data):
-            raise ValueError(f"普通发送仅允许标准诊断数据帧 0x{SIM_DIAGNOSTIC:03X}")
+        validate_monitor_frame(frame)
         if self.flash_pending.is_set() or self.eeprom.current is not None or self.eeprom.queue:
-            raise ValueError("EEPROM 或烧录事务独占发送，普通诊断已拒绝")
+            raise ValueError("EEPROM 或烧录事务进行中，普通报文发送已停止")
 
     def _send_raw(self, token, frame):
         try:
             self._check_raw(frame)
-            self._send(frame)
+            self._send(frame, raw=True)
         except Exception as error:
             message = f"0x{frame.can_id:X} 发送失败：{error}"
             self._error(message)
@@ -123,7 +131,7 @@ class Session(Thread):
 
     def _poll_raw(self):
         for token, (frame, period, due) in tuple(self.raw_cycles.items()):
-            if self.stop_requested.is_set():
+            if self.stop_requested.is_set() or self.motor_request is not None:
                 break
             now = monotonic()
             if now >= due:
@@ -169,9 +177,47 @@ class Session(Thread):
             self.errors += 1
             self.last_error = message
 
-    def _send(self, frame):
-        self.transport.send(frame)
+    def _send(self, frame, *, raw=False):
+        if raw and self.mode == "pcan":
+            self.transport.send_raw(frame)
+        else:
+            self.transport.send(frame)
         self._monitor(replace(frame, timestamp=time(), received=monotonic()))
+
+    def _poll_motor(self):
+        with self.lock:
+            pending, self.motor_request = self.motor_request, None
+        if pending is None:
+            return
+        token, command, immediate = pending
+        success = False
+        try:
+            if self.stop_requested.is_set():
+                raise RuntimeError("PCAN 正在断开")
+            if not immediate and (self.flash_pending.is_set() or self.eeprom.current is not None or self.eeprom.queue):
+                raise RuntimeError("EEPROM 或烧录事务进行中，电机指令未发送")
+            frames = (MotorCommand() if immediate else command).frames()
+            if len(frames) == 2:
+                pulse, reset = frames
+                # 上次复位帧失败时，先补发低电平以重新建立上升沿。
+                if self.motor_clear_high:
+                    self._send(reset)
+                self.motor_clear_high = True
+                try:
+                    self._send(pulse)
+                finally:
+                    self._send(reset)
+                    self.motor_clear_high = False
+            else:
+                self._send(frames[0])
+                self.motor_clear_high = False
+            success = True
+        except Exception as error:
+            message = f"电机指令发送失败：{error}"
+            self._error(message)
+            self.emit("error", message)
+        finally:
+            self.emit("motor_finished", token, success)
 
     def _recv(self, frame):
         if not math.isfinite(frame.timestamp) or frame.timestamp <= 0:
@@ -285,6 +331,7 @@ class Session(Thread):
         for _ in range(32):
             if self.stop_requested.is_set() or self.events.qsize() >= EVENT_SOFT_LIMIT:
                 return
+            self._poll_motor()
             try:
                 command, data = self.commands.get_nowait()
             except Empty:
@@ -309,6 +356,7 @@ class Session(Thread):
                 self._set_recorder(*data)
             elif command == "flash":
                 try:
+                    self._poll_motor()
                     self._flash(data)
                 finally:
                     self.flash_pending.clear()

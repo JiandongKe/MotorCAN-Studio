@@ -105,11 +105,18 @@ QPushButton#plotMode:checked, QPushButton#plotCursor:checked {
 }
 QPushButton#primary { background: $primary; border-color: $primary_hover; color: white; font-weight: 600; }
 QPushButton#primary:hover { background: $primary_hover; }
+QPushButton#motorStop:enabled { background: #B42332; border-color: #B42332; color: white; font-weight: 600; }
+QPushButton#motorStop:enabled:hover { background: #8F1C29; }
 QPushButton:disabled, QComboBox:disabled, QLineEdit:disabled { color: $disabled; border-color: $border; background: $disabled_bg; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: $focus; }
 QComboBox QAbstractItemView { background: $control; selection-background-color: $selection; }
 QGroupBox { border: 1px solid $border; border-radius: 6px; margin-top: 12px; padding: 10px 8px 6px; }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
+QGroupBox#motorControl { margin-top: 0; padding: 0; }
+QLabel#motorHeading { color: $title; font-weight: 700; }
+QGroupBox#motorControl QPushButton, QGroupBox#motorControl QComboBox, QGroupBox#motorControl QSpinBox {
+    min-height: 18px; padding: 3px 6px;
+}
 QTableView, QTreeView {
     background: $base;
     alternate-background-color: $alternate;
@@ -138,6 +145,9 @@ QMenu::item:selected { background: $selection; color: $text; }
 QProgressBar { border: 1px solid $control_border; border-radius: 4px; text-align: center; min-width: 110px; }
 QProgressBar::chunk { background: $focus; }
 QSplitter::handle { background: $border; }
+QScrollArea#waveTools QPushButton, QScrollArea#waveTools QComboBox {
+    min-height: 18px; padding: 3px 6px;
+}
 QScrollArea#waveTools QScrollBar:horizontal { height: 9px; background: $panel; }
 QScrollArea#waveTools QScrollBar::handle:horizontal {
     background: $scroll; min-width: 28px; border-radius: 4px;

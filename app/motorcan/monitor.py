@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import can_id
-from .protocol import Frame
+from .protocol import Frame, validate_monitor_frame
 from .wire import SIM_DIAGNOSTIC
 from .theme import FramedCheckBox, current_colors
 from .recording import LEGACY_TRACE_HEADER, TRACE_HEADER
@@ -168,7 +168,7 @@ class TransmitDialog(QDialog):
         self.period.setRange(0, 60000)
         self.period.setSuffix(" ms")
         self.period.setValue(message.period_ms if message else 0)
-        self.period.setToolTip("0 ms 为手动发送")
+        self.period.setToolTip("0 ms 为手动发送，5～60000 ms 可勾选周期发送")
         controls.addRow("发送周期", self.period)
         self.comment = QLineEdit(message.comment if message else "")
         controls.addRow("备注", self.comment)
@@ -218,6 +218,7 @@ class TransmitDialog(QDialog):
         extended = self.extended.isChecked()
         dlc = self.length.currentIndex()
         remote = self.remote.isChecked()
+        period = self.period.value()
         try:
             identifier = can_id(text if text.lower().startswith("0x") else f"0x{text}", extended, "CAN ID")
             payload = bytearray()
@@ -227,11 +228,14 @@ class TransmitDialog(QDialog):
                     if not re.fullmatch(r"[0-9a-fA-F]{2}", value):
                         raise ValueError(f"数据字节 {index} 需要填写两位十六进制数")
                     payload.append(int(value, 16))
+            frame = Frame(0, identifier, extended, dlc, bytes(payload), "TX", "远程" if remote else "数据")
+            validate_monitor_frame(frame)
+            if 0 < period < 5:
+                raise ValueError("发送周期须为 5～60000 ms，手动发送请填 0")
         except ValueError as error:
             self._show_error(str(error))
             return
-        frame = Frame(0, identifier, extended, dlc, bytes(payload), "TX", "远程" if remote else "数据")
-        self.message = TransmitMessage(frame, self.period.value(), self.comment.text().strip())
+        self.message = TransmitMessage(frame, period, self.comment.text().strip())
         super().accept()
 
 
@@ -575,10 +579,8 @@ class MonitorPage(QWidget):
         self.end_replay.setEnabled(False)
         self._render()
 
-    def connection(self, online, *, simulated=True):
+    def connection(self, online):
         self.online = online
-        self.allow_transmit = online and simulated
-        self.once.setToolTip("" if simulated else "暂无已确认安全的真机诊断 ID")
         self.trace_record.setEnabled(online)
         self.update_transmit(self.counts, self.active if online else set())
 
@@ -590,7 +592,7 @@ class MonitorPage(QWidget):
                 check = self.tx_table.cellWidget(row, 4).findChild(FramedCheckBox)
                 with QSignalBlocker(check):
                     check.setChecked(token in self.active)
-                check.setEnabled(self.allow_transmit and self._diagnostic(message.frame))
+                check.setEnabled(self.online)
         self._controls()
 
     def _controls(self, *_):
@@ -599,13 +601,7 @@ class MonitorPage(QWidget):
         running = selected and self.entries[row][0] in self.active
         self.edit.setEnabled(selected and not running)
         self.delete.setEnabled(selected and not running)
-        self.once.setEnabled(selected and getattr(self, "allow_transmit", False)
-                             and self._diagnostic(self.entries[row][1].frame)
-                             and self.entries[row][1].period_ms == 0)
-
-    @staticmethod
-    def _diagnostic(frame):
-        return frame.key == (SIM_DIAGNOSTIC, False) and frame.valid_data
+        self.once.setEnabled(selected and self.online and self.entries[row][1].period_ms == 0)
 
     def _write_row(self, row, token, message):
         frame = message.frame
@@ -644,9 +640,6 @@ class MonitorPage(QWidget):
 
     def _edit(self, row):
         dialog = TransmitDialog(self.entries[row][1] if row is not None else None, self)
-        dialog.identifier.setReadOnly(True)
-        dialog.extended.setEnabled(False)
-        dialog.remote.setEnabled(False)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         if row is None:

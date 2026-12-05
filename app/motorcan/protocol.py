@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from collections import defaultdict
 
 
-from .wire import STEADY_IDS, STEADY_PERIOD, WORD_OFFSETS
+from .config import can_id
+from .wire import REAL_REQUESTS, STEADY_IDS, STEADY_PERIOD, WORD_OFFSETS
 
 STEADY_OFFSETS = WORD_OFFSETS
 
@@ -27,6 +28,15 @@ class Frame:
     @property
     def valid_data(self):
         return self.kind == "数据" and 0 <= self.dlc <= 8 and self.dlc == len(self.data)
+
+
+def validate_monitor_frame(frame):
+    can_id(frame.can_id, frame.extended, "CAN ID")
+    if not frame.extended and frame.can_id in REAL_REQUESTS:
+        raise ValueError(f"CAN ID 0x{frame.can_id:03X} 为专用控制请求，请使用对应功能页面")
+    remote = frame.kind == "远程" and 0 <= frame.dlc <= 8 and not frame.data
+    if frame.direction != "TX" or not (frame.valid_data or remote):
+        raise ValueError("请使用合法的经典 CAN 数据帧或远程帧")
 
 
 class WaveDecoder:

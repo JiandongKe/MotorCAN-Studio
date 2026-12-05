@@ -5,9 +5,10 @@ from time import monotonic, sleep, time
 
 import can
 
-from .protocol import Frame, Reply, STEADY_IDS, STEADY_PERIOD
+from .motor_command import valid_motor_payload
+from .protocol import Frame, Reply, STEADY_IDS, STEADY_PERIOD, validate_monitor_frame
 from .wire import (APP_ENTER, APP_ENTER_ID, BOOT_MAGIC, BOOT_REQUEST, DLC, EEPROM_READ,
-                   EEPROM_REQUEST, EEPROM_WRITE, REAL_REQUESTS, SIM_WAVE_IDS, WAVE_ENDIAN)
+                   EEPROM_REQUEST, EEPROM_WRITE, MOTOR_CONTROL_ID, REAL_REQUESTS, SIM_WAVE_IDS, WAVE_ENDIAN)
 
 
 def pcan_channels():
@@ -59,18 +60,27 @@ class PcanTransport:
     def send(self, frame):
         if (frame.extended or frame.can_id not in REAL_REQUESTS
                 or not frame.valid_data or frame.dlc != DLC or frame.direction != "TX"):
-            raise ValueError("PCAN 仅允许固定业务请求，暂无已确认的真实诊断 ID")
+            raise ValueError("业务发送需要使用固定协议的标准数据帧")
         if frame.can_id == EEPROM_REQUEST:
             valid = (frame.data[0] in (EEPROM_READ, EEPROM_WRITE) and frame.data[1] == 0
                      and frame.data[6:] == bytes(2)
                      and (frame.data[0] != EEPROM_READ or frame.data[4:6] == bytes(2)))
         elif frame.can_id == BOOT_REQUEST:
             valid = 1 <= frame.data[0] <= 5 and frame.data[3] == 0
+        elif frame.can_id == MOTOR_CONTROL_ID:
+            valid = valid_motor_payload(frame.data)
         else:
             valid = (frame.can_id == APP_ENTER_ID and frame.data ==
                      bytes((APP_ENTER, 0, 0, 0)) + BOOT_MAGIC.to_bytes(4, "little"))
         if not valid:
             raise ValueError("固定协议请求载荷无效")
+        self._send_message(frame)
+
+    def send_raw(self, frame):
+        validate_monitor_frame(frame)
+        self._send_message(frame)
+
+    def _send_message(self, frame):
         self.bus.send(can.Message(arbitration_id=frame.can_id, is_extended_id=frame.extended,
                                   dlc=frame.dlc, is_remote_frame=frame.kind == "远程",
                                   data=frame.data, check=True), timeout=0.05)

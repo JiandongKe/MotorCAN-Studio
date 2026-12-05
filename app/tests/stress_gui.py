@@ -25,8 +25,9 @@ def main():
     app.setStyleSheet(STYLESHEET)
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
-        window = MainWindow(QSettings(str(directory / "test.ini"), QSettings.Format.IniFormat))
-        window.wave.channel_count.setValue(32)
+        settings = QSettings(str(directory / "test.ini"), QSettings.Format.IniFormat)
+        settings.setValue("sim/channel_count", 32)
+        window = MainWindow(settings)
         window.show()
         window.wave.window.setCurrentIndex(4)
         window.simulated_rate = 350

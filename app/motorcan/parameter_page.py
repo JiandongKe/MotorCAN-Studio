@@ -20,16 +20,20 @@ from .theme import current_colors
 WRITE_COLUMN = 3
 READ_COLUMN = 4
 ENTER_KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-INDEX_HELP = "控制器协议分配的参数编号，用于读写请求和 Excel 导入时匹配同一参数。"
+INDEX_HELP = "控制器协议分配的参数编号。导入后按 Excel 中的索引发送读写请求。"
 
 
 @dataclass
 class Row:
     parameter: Parameter
-    value: int
+    value: int | None
     device: int | None = None
     edited: bool = False
     error: str = ""
+
+    @property
+    def needs_write(self):
+        return self.value is not None and (self.edited or (self.device is not None and self.device != self.value))
 
 
 class ParameterModel(QAbstractTableModel):
@@ -73,7 +77,7 @@ class ParameterModel(QAbstractTableModel):
             if row.error:
                 parts.append(row.error)
             return "\n".join(part for part in parts if part)
-        different = row.device is not None and row.device != row.value
+        different = row.value is not None and row.device is not None and row.device != row.value
         pending = row.edited
         if role == Qt.ItemDataRole.BackgroundRole and column in (WRITE_COLUMN, READ_COLUMN):
             if different or (pending and column == WRITE_COLUMN):
@@ -87,7 +91,7 @@ class ParameterModel(QAbstractTableModel):
             return -1 if raw is None else raw
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             if raw is None:
-                return "—"
+                return ""
             if self.hex and column in (0, WRITE_COLUMN, READ_COLUMN):
                 return f"0x{raw & 0xFFFF:04X}"
             return str(raw)
@@ -219,13 +223,11 @@ class ParameterPage(QWidget):
     batch = Signal(object)
     cancel_requested = Signal()
     parameters_changed = Signal()
-    favorite_requested = Signal(int)
 
     def __init__(self):
         super().__init__()
         self.model = None
         self.file_directory = ""
-        self.firmware_parameters = {}
         layout = QVBoxLayout(self)
         actions = QHBoxLayout()
         self.read_button = QPushButton("读取全部")
@@ -286,9 +288,6 @@ class ParameterPage(QWidget):
         self.restore = QPushButton("恢复为读取值")
         self.restore.clicked.connect(self.restore_value)
         detail_layout.addWidget(self.restore)
-        self.favorite = QPushButton("收藏到波形页")
-        self.favorite.clicked.connect(lambda: self.favorite_requested.emit(self._selected().parameter.index))
-        detail_layout.addWidget(self.favorite)
         detail_layout.addStretch()
         self.splitter.addWidget(detail)
         self.splitter.setSizes([150, 870, 240])
@@ -331,9 +330,11 @@ class ParameterPage(QWidget):
             for row in self.model.rows:
                 index = row.parameter.index
                 row.value = targets[index]
-                if connected and index in old_model.indices:
-                    row.device = old_model.rows[old_model.indices[index]].device
-                row.edited = row.device != row.value if pending is None else index in pending
+                if connected and row.value is not None and index in old_model.indices:
+                    previous = old_model.rows[old_model.indices[index]]
+                    if previous.parameter.name == row.parameter.name:
+                        row.device = previous.device
+                row.edited = row.value is not None and (row.device != row.value if pending is None else index in pending)
         self.model.invalid.connect(self.status.setText)
         self.proxy = ParameterFilter()
         self.proxy.setSourceModel(self.model)
@@ -422,14 +423,12 @@ class ParameterPage(QWidget):
         return self.model.rows[index.row()] if index.isValid() else None
 
     def _show_detail(self, *_):
-        pending = sum(row.edited or (row.device is not None and row.value != row.device)
-                      for row in self.model.rows)
+        pending = sum(row.needs_write for row in self.model.rows)
         self.difference_count.setText(f"{pending} 项待写入")
         row = self._selected()
         ready = row is not None and not self.model.busy
-        self.single.setEnabled(ready and self.model.connected)
+        self.single.setEnabled(ready and self.model.connected and row.value is not None)
         self.read_selected.setEnabled(ready and self.model.connected)
-        self.favorite.setEnabled(row is not None)
         self.restore.setEnabled(ready and row.device is not None and
                                 row.parameter.minimum <= row.device <= row.parameter.maximum)
         if row is None:
@@ -447,7 +446,7 @@ class ParameterPage(QWidget):
 
     def write_modified(self):
         jobs = [Job(row.parameter.index, row.value) for row in self.model.rows
-                if row.edited or (row.device is not None and row.value != row.device)]
+                if row.needs_write]
         if not jobs:
             self.status.setText("没有待写入的修改项")
         self._submit(jobs)
@@ -460,7 +459,8 @@ class ParameterPage(QWidget):
             self.status.setText("请选择两个参数备份")
             return
         try:
-            old, new = ({spec.index: value for spec, value in load_entries(path)} for path in paths)
+            old, new = ({spec.index: "空白" if value is None else value for spec, value in load_entries(path)}
+                        for path in paths)
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "比较失败", str(error))
             return
@@ -477,10 +477,17 @@ class ParameterPage(QWidget):
         self._submit([Job(row.parameter.index) for row in self.model.rows])
 
     def write_all(self):
-        self._submit([Job(row.parameter.index, row.value) for row in self.model.rows])
+        jobs = [Job(row.parameter.index, row.value) for row in self.model.rows if row.value is not None]
+        if not jobs:
+            self.status.setText("没有待写入的参数值")
+            return
+        self._submit(jobs)
 
     def write_one(self, key):
         row = self.model.rows[self.model.indices[key]]
+        if row.value is None:
+            self.status.setText("请先填写待写入值")
+            return
         self._submit([Job(key, row.value)])
 
     def event_update(self, event):
@@ -552,14 +559,6 @@ class ParameterPage(QWidget):
             return
         try:
             entries = load_entries(path)
-            for position, (spec, value) in enumerate(entries):
-                firmware = self.firmware_parameters.get(spec.index)
-                if firmware is None:
-                    continue
-                if spec.name != firmware.name:
-                    raise ValueError(f"索引 {spec.index} 对应固件参数 {firmware.name}，Excel 中为 {spec.name}")
-                input_integer(value, firmware.minimum, firmware.maximum, f"索引 {spec.index} 的写入值")
-                entries[position] = firmware, value
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "导入失败", str(error))
             return

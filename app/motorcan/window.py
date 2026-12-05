@@ -61,6 +61,7 @@ class MainWindow(QMainWindow):
         self.state_tone = "muted"
         self.session = None
         self.session_finished = True
+        self.capture_target = True
         self.simulated_rate = 200
         self.online = False
         self.monitor_revision = -1
@@ -140,10 +141,9 @@ class MainWindow(QMainWindow):
         self.wave.export_requested.connect(self._export_wave)
         self.wave.replay_requested.connect(self._open_wave_replay)
         self.wave.status_message.connect(lambda message: self.statusBar().showMessage(message, 9000))
+        self.wave.motor.requested.connect(self.submit_motor)
+        self.wave.motor.load(self.user_dir / "motor-control-options.json")
         self.wave.capture_requested.connect(self._capture)
-        self.wave.open_eeprom.clicked.connect(self._jump_to_parameter)
-        self.parameters.favorite_requested.connect(self._favorite_parameter)
-        self.wave.channel_count.valueChanged.connect(self._change_channel_count)
         self.wave.fps.currentIndexChanged.connect(self._set_fps)
         self.parameters.batch.connect(self.submit)
         self.parameters.cancel_requested.connect(lambda: self.online and self._enqueue("cancel", None))
@@ -192,9 +192,15 @@ class MainWindow(QMainWindow):
         self.settings.setValue("window/fps", fps)
 
     def _capture(self, enabled):
-        if self.online:
-            if self._enqueue("capture", enabled) and enabled:
-                self.wave._resume()
+        if not self.online or self.flash.busy:
+            return
+        # 采集请求尚未收到应答时也按最后提交的状态去重。
+        if enabled != self.capture_target:
+            if not self._enqueue("capture", enabled):
+                return
+            self.capture_target = enabled
+        if enabled:
+            self.wave.start_live_view()
 
     def _record(self, kind, enabled):
         if not self.online or self.flash.busy:
@@ -269,36 +275,6 @@ class MainWindow(QMainWindow):
         self.monitor_revision = -1
         self.monitor._render()
 
-    def _favorite_parameter(self, index):
-        key = f"{self.mode}/favorites"
-        values = self.settings.value(key, "", type=str).split(",")
-        token = str(index)
-        if token not in values:
-            values.append(token)
-        self.settings.setValue(key, ",".join(filter(None, values)))
-        self._load_favorites()
-        self.wave.favorites.setCurrentIndex(self.wave.favorites.findData(index))
-
-    def _load_favorites(self):
-        values = self.settings.value(f"{self.mode}/favorites", "", type=str).split(",")
-        self.wave.favorites.clear()
-        self.wave.favorites.addItem("收藏参数")
-        for row in self.parameters.model.rows:
-            spec = row.parameter
-            if str(spec.index) in values:
-                self.wave.favorites.addItem(f"{spec.name} · {spec.index}", spec.index)
-
-    def _jump_to_parameter(self):
-        self.tabs.setCurrentWidget(self.parameters)
-        index = self.wave.favorites.currentData()
-        if index in self.parameters.model.indices:
-            self.parameters.search.clear()
-            self.parameters.group.setCurrentIndex(0)
-            source = self.parameters.model.index(self.parameters.model.indices[index], 3)
-            target = self.parameters.proxy.mapFromSource(source)
-            self.parameters.table.setCurrentIndex(target)
-            self.parameters.table.scrollTo(target)
-
     @staticmethod
     def _settings():
         folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppConfigLocation))
@@ -315,29 +291,15 @@ class MainWindow(QMainWindow):
         self.wave.appearance_mode = self.mode
         self.wave.migrate_appearance(CONFIG_DIR / f"{profile}-signals.json",
                                      self.settings.value(f"{self.mode}/signals", "", type=str))
-        count = 8 if self.mode == "sim" else 4
-        maximum = 32 if self.mode == "sim" else len(WAVE_IDS) * 3
-        try:
-            count = self.settings.value(f"{self.mode}/channel_count", count, type=int)
-        except (ValueError, TypeError):
-            count = 8 if self.mode == "sim" else 4
-        with QSignalBlocker(self.wave.channel_count):
-            self.wave.channel_count.setRange(1, maximum)
-            self.wave.channel_count.setValue(max(1, min(maximum, count)))
-        self.signals = fixed_signals(self.mode, self.wave.channel_count.value())
-        self.wave.apply(self.signals, None)
-        self._load_parameters()
-        self._load_favorites()
-
-    def _change_channel_count(self, count):
-        if not self.session_finished:
-            return
-        self.wave.save_last_workspace()
+        count = len(WAVE_IDS) * 3
+        if self.mode == "sim":
+            try:
+                count = max(1, min(32, self.settings.value("sim/channel_count", 8, type=int)))
+            except (ValueError, TypeError):
+                count = 8
         self.signals = fixed_signals(self.mode, count)
         self.wave.apply(self.signals, None)
-        self.wave.load_last_workspace()
-        self.settings.setValue(f"{self.mode}/channel_count", count)
-        self._sync_settings()
+        self._load_parameters()
 
     def _sync_settings(self):
         self.settings.sync()
@@ -361,7 +323,6 @@ class MainWindow(QMainWindow):
         return "pcan/com_eep_parameter_table" if self.mode == "pcan" else "sim/parameter_table"
 
     def _load_parameters(self):
-        self.parameters.firmware_parameters = {spec.index: spec for spec in self.definitions} if self.mode == "pcan" else {}
         key = self._parameter_table_key()
         self.parameters.parameter_source = ""
         self.parameters.table.setToolTip("")
@@ -379,7 +340,8 @@ class MainWindow(QMainWindow):
             try:
                 data = json.loads(raw)
                 parameters = records(data, "parameters", Parameter.parse, lambda spec: spec.index)
-                targets = {spec.index: integer(item["value"], spec.minimum, spec.maximum, "设定值")
+                targets = {spec.index: None if item["value"] is None else
+                           integer(item["value"], spec.minimum, spec.maximum, "设定值")
                            for spec, item in zip(parameters, data["parameters"])}
                 pending = {spec.index for spec, item in zip(parameters, data["parameters"])
                            if boolean(item["edited"], "待写入状态")}
@@ -400,7 +362,8 @@ class MainWindow(QMainWindow):
             data = json.loads(raw)
             specs = records(data, "parameters", Parameter.parse, lambda spec: spec.index)
             for spec, row in zip(specs, data["parameters"]):
-                integer(row["value"], spec.minimum, spec.maximum, "设定值")
+                if row["value"] is not None:
+                    integer(row["value"], spec.minimum, spec.maximum, "设定值")
                 boolean(row["edited"], "待写入状态")
         except (ValueError, TypeError, KeyError):
             return False
@@ -419,7 +382,6 @@ class MainWindow(QMainWindow):
     def _save_parameters(self):
         self._store_parameter_table()
         self._sync_settings()
-        self._load_favorites()
         if self.online and self.mode == "sim":
             rows = self.parameters.model.rows
             self._enqueue("set_parameters", tuple(row.parameter for row in rows))
@@ -458,9 +420,9 @@ class MainWindow(QMainWindow):
         self.mode_box.setEnabled(not active)
         for widget in (self.channel, self.scan, self.bitrate):
             widget.setEnabled(not active and not simulated)
-        self.wave.channel_count.setEnabled(not active)
         self.wave.replay.setEnabled(not active)
-        self.monitor.connection(self.online, simulated=simulated)
+        self.monitor.connection(self.online)
+        self.wave.motor.connection(self.online and not simulated and not flashing)
         self.wave.capture_state(self.online and not flashing, self.online and self.session.capturing)
         self.wave.analysis.trusted_time = simulated
         self.monitor.setEnabled(not flashing)
@@ -511,6 +473,11 @@ class MainWindow(QMainWindow):
         previous = self.session
         self.session = Session(self.mode, channel, self.bitrate.currentData(), self.signals,
                                parameters, self.spec, self.simulated_rate)
+        self.capture_target = self.session.capturing
+        if previous is not None and (previous.mode, previous.channel, previous.bitrate) == (
+            self.mode, channel, self.session.bitrate
+        ):
+            self.session.motor_clear_high = previous.motor_clear_high
         same_capture = (previous is not None and previous.mode == self.mode
                         and previous.signals == self.signals and self.wave.store is previous.samples)
         if same_capture:
@@ -619,6 +586,13 @@ class MainWindow(QMainWindow):
         if self.online and not self.flash.busy:
             self._enqueue(command, data)
 
+    def submit_motor(self, token, command, immediate):
+        if not self.online or self.mode != "pcan" or self.flash.busy:
+            self.statusBar().showMessage("电机控制需要可用的真实 PCAN 连接", 9000)
+            self.wave.motor.finished(token, False)
+        elif not self._enqueue("motor", (token, command, immediate)):
+            self.wave.motor.finished(token, False)
+
     def inject(self, fault):
         if self.online and self.mode == "sim":
             command = ("malformed", None) if fault == "malformed" else ("fault", fault)
@@ -686,12 +660,14 @@ class MainWindow(QMainWindow):
                         self.statusBar().clearMessage()
                 case "capture":
                     self.wave.analysis.reset_fft()
-                    self.wave.capture_state(self.online, event[1])
+                    self.wave.capture_state(self.online and not self.flash.busy, event[1])
                 case "recording":
                     _, kind, path, error = event
                     if self.recording_paths.get(kind) == path:
                         self._set_record_button(kind, False)
                     self.statusBar().showMessage(f"记录失败 · {error}" if error else f"已保存记录 · {path}", 7000)
+                case "motor_finished":
+                    self.wave.motor.finished(*event[1:])
                 case "flash_progress":
                     self.flash.progress_update(*event[1:])
                 case "flash_finished":

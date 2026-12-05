@@ -85,8 +85,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("data[0] = *sequence & 0x00FFU", bsp)
         self.assertIn("data[1] = *sequence >> 8U", bsp)
         self.assertIn("data[2] = (uint16_t)ch1 & 0x00FFU", bsp)
-        self.assertIn("eep_response[1] = status", eeprom)
-        self.assertIn("eep_response[7] = ram_bits >> 8U", eeprom)
+        response = re.search(r"\b((?:eep_)?response)\[1\]\s*=\s*status;", eeprom)
+        self.assertIsNotNone(response, "EEPROM 应答字节 1 应为状态码")
+        self.assertIn(f"{response[1]}[7] = ram_bits >> 8U", eeprom)
         self.assertIn("request[1] | (request[2] << 8U)", boot)
         self.assertFalse(set(WAVE_IDS) & set(STEADY_IDS))
 
