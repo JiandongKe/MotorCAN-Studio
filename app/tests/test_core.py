@@ -135,7 +135,7 @@ class CoreTests(unittest.TestCase):
         engine.poll()
         self.assertEqual(len(sent), 1)
         self.assertIn("不一致", events[-2][2])
-        self.assertEqual(events[-2][-1], 1)
+        self.assertEqual(events[-2][4:], (1, 7))
         self.assertEqual(events[-1][3], (16,))
 
     def test_can_monitor_aggregates_latest_frames_beyond_raw_history(self):

@@ -13,12 +13,13 @@ from PySide6.QtWidgets import (
 )
 
 from .config import INT16_MAX, INT16_MIN, Parameter
-from .eeprom import Job
-from .parameter_excel import input_integer, load_entries, save_workbook
+from .eeprom import Job, OUT_OF_RANGE_STATUS
+from .parameter_excel import InputRangeError, input_integer, load_entries, save_workbook
 from .theme import current_colors
 
 WRITE_COLUMN = 3
 READ_COLUMN = 4
+STATUS_COLUMN = 6
 ENTER_KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
 INDEX_HELP = "控制器协议分配的参数编号。导入后按 Excel 中的索引发送读写请求。"
 
@@ -30,10 +31,16 @@ class Row:
     device: int | None = None
     edited: bool = False
     error: str = ""
+    range_error: str = ""
+    device_status: int | None = None
+
+    @property
+    def can_write(self):
+        return self.value is not None and not self.range_error
 
     @property
     def needs_write(self):
-        return self.value is not None and (self.edited or (self.device is not None and self.device != self.value))
+        return self.can_write and (self.edited or (self.device is not None and self.device != self.value))
 
 
 class ParameterModel(QAbstractTableModel):
@@ -74,17 +81,21 @@ class ParameterModel(QAbstractTableModel):
                 parts.insert(0, INDEX_HELP)
             if column == WRITE_COLUMN:
                 parts.append("回车写入设备，离开单元格保留待写值")
-            if row.error:
-                parts.append(row.error)
+            parts.extend((row.range_error, row.error))
             return "\n".join(part for part in parts if part)
         different = row.value is not None and row.device is not None and row.device != row.value
         pending = row.edited
         if role == Qt.ItemDataRole.BackgroundRole and column in (WRITE_COLUMN, READ_COLUMN):
             if different or (pending and column == WRITE_COLUMN):
                 return QColor(current_colors()["warning_bg"])
-        if role == Qt.ItemDataRole.ForegroundRole and column == READ_COLUMN and row.error:
-            return QColor(current_colors()["error"])
-        state = row.error if row.error else "待写入" if different or pending else "一致" if row.device is not None else "未读取"
+        out_of_range = bool(row.range_error) or row.device_status == OUT_OF_RANGE_STATUS
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if (column == STATUS_COLUMN and out_of_range) or (column == READ_COLUMN and row.error):
+                return QColor(current_colors()["error"])
+        if out_of_range:
+            state = "超范围"
+        else:
+            state = row.error or ("待写入" if different or pending else "一致" if row.device is not None else "未读取")
         raw = (spec.index, spec.name, spec.group, row.value, row.device, spec.unit or "—", state,
                "是" if spec.stored else "否", spec.description)[column]
         if role == self.SortRole:
@@ -108,17 +119,26 @@ class ParameterModel(QAbstractTableModel):
         row = self.rows[index.row()]
         try:
             value = input_integer(value, row.parameter.minimum, row.parameter.maximum, "写入参数", signed=True)
+        except InputRangeError as error:
+            row.range_error = str(error)
+            # 只刷新状态单元格，保留尚未改正的编辑框内容。
+            status = self.index(index.row(), STATUS_COLUMN)
+            self.dataChanged.emit(status, status)
+            self.invalid.emit(row.range_error)
+            return False
         except ValueError as error:
             self.invalid.emit(str(error))
             return False
-        if value != row.value:
+        if value != row.value or row.range_error:
             self.stage(row, value)
         return True
 
     def stage(self, row, value):
         row.value = value
-        row.edited = value != row.device
+        row.edited = bool(row.range_error) or value != row.device
+        row.range_error = ""
         row.error = ""
+        row.device_status = None
         self.notify(row.parameter.index)
 
     def add(self, parameters):
@@ -258,6 +278,7 @@ class ParameterPage(QWidget):
         filters.addWidget(self.format)
         layout.addLayout(filters)
         self.table = QTableView()
+        self.table.verticalHeader().hide()
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
         self.table.setTabKeyNavigation(True)
@@ -414,7 +435,9 @@ class ParameterPage(QWidget):
         self.progress.setValue(0)
         self.status.setText("准备逐项写入并读回" if self.writing else "准备逐项读取")
         for job in jobs:
-            self.model.rows[self.model.indices[job.index]].error = "等待发送"
+            row = self.model.rows[self.model.indices[job.index]]
+            row.error = "等待发送"
+            row.device_status = None
         self._controls()
         self.batch.emit(jobs)
 
@@ -427,7 +450,7 @@ class ParameterPage(QWidget):
         self.difference_count.setText(f"{pending} 项待写入")
         row = self._selected()
         ready = row is not None and not self.model.busy
-        self.single.setEnabled(ready and self.model.connected and row.value is not None)
+        self.single.setEnabled(ready and self.model.connected and row.can_write)
         self.read_selected.setEnabled(ready and self.model.connected)
         self.restore.setEnabled(ready and row.device is not None and
                                 row.parameter.minimum <= row.device <= row.parameter.maximum)
@@ -436,12 +459,14 @@ class ParameterPage(QWidget):
             return
         spec = row.parameter
         self.detail.setText(f"{spec.name}\n索引 {spec.index} / INT16\n范围 {spec.minimum}–{spec.maximum} {spec.unit}\n"
-                            f"默认 {spec.default}\n{spec.description}\n{row.error}")
+                            f"默认 {spec.default}\n{spec.description}\n{row.range_error or row.error}")
 
     def restore_value(self):
         row = self._selected()
         if self.restore.isEnabled() and row is not None:
             row.value, row.edited, row.error = row.device, False, ""
+            row.range_error = ""
+            row.device_status = None
             self.model.notify(row.parameter.index)
 
     def write_modified(self):
@@ -477,7 +502,7 @@ class ParameterPage(QWidget):
         self._submit([Job(row.parameter.index) for row in self.model.rows])
 
     def write_all(self):
-        jobs = [Job(row.parameter.index, row.value) for row in self.model.rows if row.value is not None]
+        jobs = [Job(row.parameter.index, row.value) for row in self.model.rows if row.can_write]
         if not jobs:
             self.status.setText("没有待写入的参数值")
             return
@@ -485,6 +510,9 @@ class ParameterPage(QWidget):
 
     def write_one(self, key):
         row = self.model.rows[self.model.indices[key]]
+        if row.range_error:
+            self.status.setText(row.range_error)
+            return
         if row.value is None:
             self.status.setText("请先填写待写入值")
             return
@@ -514,9 +542,10 @@ class ParameterPage(QWidget):
             self.model.notify(key)
             self.progress.setValue(done)
         elif kind == "failed":
-            key, reason, written, actual = data
+            key, reason, written, actual, device_status = data
             row = self.model.rows[self.model.indices[key]]
             row.error = reason
+            row.device_status = device_status
             if actual is not None or written:
                 row.device = actual
             if written:

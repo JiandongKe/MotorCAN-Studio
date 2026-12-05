@@ -1,4 +1,5 @@
 import csv
+from dataclasses import replace
 import os
 import tempfile
 import unittest
@@ -20,7 +21,7 @@ from openpyxl import Workbook, load_workbook
 
 from motorcan.config import write_json
 from motorcan.samples import SampleStore
-from motorcan.parameter_page import READ_COLUMN, WRITE_COLUMN
+from motorcan.parameter_page import READ_COLUMN, STATUS_COLUMN, WRITE_COLUMN
 from motorcan.parameter_excel import HEADERS, SHEET
 from motorcan.monitor import TransmitDialog, TransmitMessage
 from motorcan.motor_control import MotorOptionsDialog
@@ -1273,6 +1274,58 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("设备状态 5", rows[1].error)
         self.assertEqual(rows[1].device, 0)
         self.assertIn("索引 16", ui.status.text())
+
+    def test_eeprom_range_error_is_visible_until_a_valid_write_is_confirmed(self):
+        self.connect()
+        ui = self.window.parameters
+        self.window.tabs.setCurrentWidget(ui)
+        ui.read_all()
+        self.wait(lambda: not ui.model.busy)
+        self.assertTrue(ui.table.verticalHeader().isHidden())
+
+        key = 48
+        row_number = ui.model.indices[key]
+        row = ui.model.rows[row_number]
+        status = ui.model.index(row_number, STATUS_COLUMN)
+        target = ui.proxy.mapFromSource(ui.model.index(row_number, WRITE_COLUMN))
+        self.assertEqual(ui.model.data(status), "一致")
+        ui.table.setCurrentIndex(target)
+        ui.table.edit(target)
+        self.wait(lambda: isinstance(QApplication.focusWidget(), QLineEdit)
+                  and QApplication.focusWidget() is not ui.search)
+        editor = QApplication.focusWidget()
+        tx = self.window.session.tx
+        editor.setText("1001")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        self.assertEqual(ui.model.data(status), "超范围")
+        self.assertEqual(editor.text(), "1001")
+        self.assertEqual((row.value, row.device, self.window.session.tx), (500, 500, tx))
+        self.assertFalse(ui.single.isEnabled())
+        with patch.object(ui, "_submit") as submit:
+            ui.write_all()
+            self.assertNotIn(key, [job.index for job in submit.call_args.args[0]])
+        ui.write_one(key)
+        self.assertEqual(self.window.session.tx, tx)
+
+        editor.setText("500")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        self.wait(lambda: self.window.session.tx == tx + 1 and not ui.model.busy)
+        self.assertEqual(ui.model.data(status), "一致")
+        self.assertEqual(row.device, 500)
+
+        transport = self.window.session.transport
+        transport.parameters[key] = replace(transport.parameters[key], maximum=600)
+        source = ui.model.index(row_number, WRITE_COLUMN)
+        self.assertTrue(ui.model.setData(source, "750"))
+        ui.write_one(key)
+        self.wait(lambda: not ui.model.busy)
+        self.assertEqual(ui.model.data(status), "超范围")
+        self.assertIn("设备状态 3", row.error)
+        self.assertTrue(ui.model.setData(source, "550"))
+        ui.write_one(key)
+        self.wait(lambda: not ui.model.busy)
+        self.assertEqual(ui.model.data(status), "一致")
+        self.assertEqual(row.device, 550)
 
     def test_read_all_continues_after_eeprom_mismatch(self):
         self.connect()

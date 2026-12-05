@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from time import monotonic
 
 
+OUT_OF_RANGE_STATUS = 3
+
+
 @dataclass(frozen=True)
 class Job:
     index: int
@@ -72,7 +75,7 @@ class EepromQueue:
                 warning = message
             else:
                 actual = reply.ram_value if reply.status in (3, 4, 5, 6, 7) else None
-                self.fail(message, actual)
+                self.fail(message, actual, device_status=reply.status)
                 return True
         elif (reply.eeprom_value != reply.ram_value
               or job.value is not None and reply.ram_value != job.value):
@@ -90,12 +93,12 @@ class EepromQueue:
             self.emit("finished", self.done, self.total)
         return True
 
-    def fail(self, reason, actual=None):
+    def fail(self, reason, actual=None, *, device_status=None):
         if self.current is None and not self.queue:
             return
         failed = self.current.index if self.current is not None else None
         if failed is not None:
-            self.emit("failed", failed, reason, self.current.value is not None, actual)
+            self.emit("failed", failed, reason, self.current.value is not None, actual, device_status)
         indices = tuple(job.index for job in self.queue)
         self.current = None
         self.queue.clear()

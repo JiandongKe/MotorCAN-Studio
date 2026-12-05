@@ -19,16 +19,23 @@ LEGACY_VALUE = "设定值"
 HEADERS = ("索引", "参数名称", "分组", READ_VALUE, "最小值", "最大值", "默认值", "说明", "单位", "存储")
 
 
+class InputRangeError(ValueError):
+    pass
+
+
 def input_integer(value, minimum, maximum, label, *, signed=False):
     if isinstance(value, str):
         value = value.strip()
         if re.fullmatch(r"-?[0-9]{1,5}", value):
             value = int(value, 10)
-        elif signed and re.fullmatch(r"0[xX][0-9a-fA-F]{1,4}", value):
+        elif re.fullmatch(r"0[xX][0-9a-fA-F]{1,8}", value):
+            signed_word = signed and len(value) <= 6
             value = int(value, 16)
-            if value > INT16_MAX:
+            if signed_word and value > INT16_MAX:
                 value -= 65536
-    return integer(value, minimum, maximum, label, hexadecimal=True)
+    if type(value) is int and not minimum <= value <= maximum:
+        raise InputRangeError(f"{label} 必须为 {minimum}～{maximum} 的整数")
+    return integer(value, minimum, maximum, label)
 
 
 def save_workbook(path, rows):
