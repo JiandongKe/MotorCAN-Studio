@@ -38,7 +38,7 @@ class MonitorRow:
 
 class Session(Thread):
     def __init__(self, mode, channel, bitrate, signals, parameters, spec,
-                 simulated_rate=200):
+                 simulated_rate=200, *, capture=True):
         super().__init__(name="CAN I/O")
         self.mode, self.channel, self.bitrate = mode, channel, bitrate
         self.signals, self.parameters = signals, parameters
@@ -64,7 +64,7 @@ class Session(Thread):
         self.motor_request = None
         self.motor_clear_high = False
         self.simulated_rate = simulated_rate
-        self.capturing = True
+        self.capturing = capture
         self.recorders = {}
         self.draining = []
 
@@ -352,6 +352,14 @@ class Session(Thread):
                     self.wave_sequence.reset()
                 self.capturing = data
                 self.emit("capture", data)
+            elif command == "clear_wave":
+                self._publish_wave(self.wave_sequence.flush(force=True))
+                self.wave_sequence.reset()
+                self.last_wave_time.clear()
+                self.open_gaps.clear()
+                self.capture_segment.clear()
+                self.samples.clear()
+                self.emit("wave_cleared")
             elif command == "record":
                 self._set_recorder(*data)
             elif command == "flash":

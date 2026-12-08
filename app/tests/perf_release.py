@@ -26,7 +26,7 @@ def memory():
     return round(info.ws/2**20, 2), round(info.private/2**20, 2)
 
 p=argparse.ArgumentParser()
-for key in ('count','rate','seconds','fps'):
+for key in ('count','rate','seconds'):
     p.add_argument(key,type=int)
 p.add_argument("--record", action="store_true")
 p.add_argument("--gaps", action="store_true")
@@ -39,7 +39,6 @@ with tempfile.TemporaryDirectory() as tmp:
     settings.setValue("sim/channel_count", args.count)
     window = MainWindow(settings)
     assert window.mode == 'sim'
-    window.wave.fps.setCurrentIndex(int(args.fps == 60))
     window.wave.window.setCurrentIndex(4)
     # Match nominal frame load despite using 3 channels per frame.
     groups = (args.count + 2) // 3
@@ -73,6 +72,8 @@ with tempfile.TemporaryDirectory() as tmp:
         worst = max(worst, (now-prev)*1000)
         prev = now
         session = window.session
+        if not window.wave.capturing and window.wave.capture.isEnabled():
+            window.wave.capture.click()
         if args.record and window.online and not recording_started:
             recording_started = True
             window._record("wave", True)
@@ -85,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
             draws = window.wave.count
             ring_lengths = [item.size for item in session.samples.snapshot(keys=[window.signals[0].id]).values()]
             print(json.dumps(dict(t=round(dur,3), requested_channels=args.count, desired_rate=requested, new_protocol_groups=groups,
-                requested_fps=args.fps, rx=rx, wave_frames=session.transport.frame_number if hasattr(session,'transport') else 0,
+                target_fps=60, rx=rx, wave_frames=session.transport.frame_number if hasattr(session,'transport') else 0,
                 tx=tx, errors=errors, ui_fps=round(draws/dur,3), cpu_s=round(process_time()-cpu_start,3),
                 ws_mib=working, private_mib=private, max_gap_ms=round(worst,2), events=event_max,
                 commands=command_max, raw_history=len(session.recent_frames()), ring=ring_lengths[0],

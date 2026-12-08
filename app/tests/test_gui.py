@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QSpinBox
+from PySide6.QtWidgets import QApplication, QLineEdit, QSpinBox
 from openpyxl import Workbook, load_workbook
 
 from motorcan.config import write_json
@@ -56,9 +56,12 @@ class DesktopTests(unittest.TestCase):
             QTest.qWait(15)
         self.assertTrue(condition())
 
-    def connect(self):
+    def connect(self, *, capture=True):
         self.window.toggle_connection()
         self.wait(lambda: self.window.online)
+        if capture:
+            self.window.wave.capture.click()
+            self.wait(lambda: self.window.wave.capturing)
 
     def disconnect(self):
         self.window.toggle_connection()
@@ -94,7 +97,7 @@ class DesktopTests(unittest.TestCase):
             self.assertLess(actions.mapToGlobal(QPointF(0, 0).toPoint()).y(),
                             wave.metric_cards[0][0].mapToGlobal(QPointF(0, 0).toPoint()).y())
         self.assertEqual([actions.layout().itemAt(i).widget().text() for i in range(6)],
-                         ["保存当前", "信号", "分析", "记录 CSV", "导出缓存", "离线波形"])
+                         ["保存当前", "信号", "分析", "记录 CSV", "导出波形", "离线波形"])
         wave.panel_buttons[0].click()
         self.assertFalse(wave.tree.isVisible())
         tabs.setCurrentWidget(window.parameters)
@@ -295,10 +298,9 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(len(wave.metric_cards), 6)
         self.assertFalse(hasattr(wave, "template"))
         self.assertLess(wave.save_current.x(), wave.panel_buttons[0].x())
-        self.assertIs(wave.layout_choice.parentWidget(), wave.tree.parentWidget())
         self.wait(lambda: wave.metric_cards[0][2].text() == "482")
         self.assertEqual(wave.metric_cards[4][2].text(), "-8")
-        wave.stop.click()
+        wave.capture.click()
         self.wait(lambda: not wave.capturing)
         end = wave.store.end_time()
         frames = self.window.session.steady_snapshot()
@@ -325,11 +327,10 @@ class DesktopTests(unittest.TestCase):
     def test_v2_linked_layout_and_restart(self):
         self.connect()
         wave = self.window.wave
-        wave.layout_choice.setCurrentIndex(4)
         wave.plot_choices["ch08"].setCurrentIndex(3)
         wave.link_x.setChecked(True)
         self.wait(lambda: wave.curves["ch08"].xData is not None)
-        self.assertEqual(wave.open_groups, {1, 2, 3, 4})
+        self.assertEqual(wave.open_groups, {1, 4})
         wave.plots[4].setXRange(0.1, 0.5, padding=0)
         wave._manual_range(4, [True, False])
         for plot in wave.plots.values():
@@ -337,17 +338,15 @@ class DesktopTests(unittest.TestCase):
         before_y = wave.plots[1].viewRange()[1]
         wave.plots[4].setYRange(-20, 80, padding=0)
         self.assertEqual(wave.plots[1].viewRange()[1], before_y)
-        wave.search.setText("ch08")
+        wave.group_filter.setCurrentIndex(3)
         self.assertTrue(wave.items["ch01"].isHidden())
         self.assertTrue(wave.curves["ch01"].isVisible())
         wave.save_workspace()
-        self.window.wave.fps.setCurrentIndex(1)
         self.assertEqual(self.window.timer.interval(), 17)
         self.disconnect()
         self.window.close()
         restored = MainWindow(self.window.settings)
         self.assertTrue(restored.wave.link_x.isChecked())
-        self.assertEqual(restored.wave.layout_choice.currentIndex(), 4)
         self.assertEqual(restored.wave.signal_by_id["ch08"].plot, 4)
         self.assertEqual(restored.timer.interval(), 17)
         restored.close()
@@ -359,16 +358,13 @@ class DesktopTests(unittest.TestCase):
         wave.record.click()
         monitor.trace_record.click()
         self.wait(lambda: session.rx >= 80)
-        wave.pause.click()
-        before = len(session.samples.snapshot(keys=["ch01"])["ch01"])
-        self.wait(lambda: len(session.samples.snapshot(keys=["ch01"])["ch01"]) > before)
-        wave.stop.click()
+        wave.capture.click()
         self.wait(lambda: not wave.capturing)
         end = session.samples.end_time()
         before = session.rx
         self.wait(lambda: session.rx >= before + 15)
         self.assertEqual(session.samples.end_time(), end)
-        wave.start.click()
+        wave.capture.click()
         self.wait(lambda: wave.capturing and session.samples.end_time() > end)
         wave.record.click()
         monitor.trace_record.click()
@@ -428,6 +424,7 @@ class DesktopTests(unittest.TestCase):
         wave = self.window.wave
         self.wait(lambda: len(wave.cursor_cache) == 8)
         self.assertEqual(wave.open_groups, {1})
+        self.assertFalse(wave.plots[1].titleLabel.isVisible())
         self.assertEqual(wave.tree.columnCount(), 4)
         self.assertEqual(wave.tree.headerItem().text(2), "绘图区")
         self.assertTrue(all(choice.count() == 4 and choice.currentData() == 1
@@ -436,6 +433,8 @@ class DesktopTests(unittest.TestCase):
         start_count = len(wave.store.snapshot(keys=["ch05"])["ch05"])
         wave.plot_choices["ch05"].setCurrentIndex(1)
         self.assertEqual(wave.open_groups, {1, 2})
+        self.assertTrue(wave.plots[1].titleLabel.isVisible())
+        self.assertEqual(wave.plots[2].titleLabel.text, "绘图区 2")
         self.assertIn(wave.curves["ch05"], wave.plots[2].items)
         self.wait(lambda: wave.plots[1].vb.height() < height)
         wave.plot_choices["ch06"].setCurrentIndex(2)
@@ -444,17 +443,24 @@ class DesktopTests(unittest.TestCase):
         wave.plot_choices["ch05"].setCurrentIndex(0)
         self.assertEqual(wave.open_groups, {1, 3})
         self.assertIsNone(wave.plots[2].scene())
+        wave.items["ch06"].setCheckState(0, Qt.CheckState.Unchecked)
+        self.assertEqual(wave.open_groups, {1})
+        self.assertIsNone(wave.plots[3].scene())
+        self.assertFalse(wave.plots[1].titleLabel.isVisible())
+        wave.items["ch06"].setCheckState(0, Qt.CheckState.Checked)
         self.wait(lambda: len(wave.store.snapshot(keys=["ch05"])["ch05"]) > start_count)
         self.disconnect()
         self.connect()
         self.assertEqual(wave.open_groups, {1, 3})
 
     def test_scope_zoom_axes_fit_reset_and_cursor(self):
-        self.connect()
         wave = self.window.wave
-        self.wait(lambda: len(wave.cursor_cache) == 8)
+        store = SampleStore(self.window.signals, capacity=32)
+        wave.apply(self.window.signals, store, origin=0.0)
+        store.append([("ch01", 1, 2, 2.0), ("ch05", 1, -2, -2.0)])
+        wave.capture_state(True, True)
         wave.plot_choices["ch05"].setCurrentIndex(1)
-        wave.pause.click()
+        wave.link_x.setChecked(False)
         one, two = wave.plots[1].vb, wave.plots[2].vb
         QTest.qWait(25)
         x1, y1 = one.viewRange()
@@ -465,8 +471,7 @@ class DesktopTests(unittest.TestCase):
         one.showAxRect(rect)
         self.assertEqual(one.viewRange()[0], x1)
         self.assertNotEqual(one.viewRange()[1], y1)
-        self.assertFalse(wave.following[1])
-        self.assertFalse(wave.auto.isChecked())
+        self.assertTrue(wave.following[1])
         new_y = one.viewRange()[1]
         QTest.mouseClick(wave.mouse_modes.button(3), Qt.MouseButton.LeftButton)
         self.assertEqual(wave.mouse_modes.checkedId(), -1)
@@ -482,7 +487,6 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(two.viewRange(), [x2, y2])
         self.assertFalse(wave.following[1])
         self.assertTrue(wave.following[2])
-        self.assertFalse(wave.auto.isChecked())
         QTest.mouseClick(wave.mouse_modes.button(1), Qt.MouseButton.LeftButton)
         self.assertEqual(one.mouseEnabled(), [True, True])
         bounds = one.sceneBoundingRect()
@@ -504,10 +508,12 @@ class DesktopTests(unittest.TestCase):
         QTest.mouseRelease(wave.chart.viewport(), Qt.MouseButton.LeftButton, pos=end)
         self.assertNotEqual(one.viewRange()[0], before_pan[0])
         self.assertAlmostEqual(np.ptp(one.viewRange()[0]), np.ptp(before_pan[0]))
-        wave.auto.setChecked(True)
-        self.assertTrue(wave.auto.isChecked())
-        self.assertEqual(one.viewRange()[0], x1)
-        self.assertTrue(one.autoRangeEnabled()[1])
+        before_y = one.viewRange()[1]
+        wave.window.setCurrentIndex(wave.window.findData(30))
+        self.assertTrue(all(wave.following.values()))
+        self.assertEqual(one.viewRange()[0], [0, 30])
+        self.assertEqual(one.viewRange()[1], before_y)
+        self.assertFalse(one.autoRangeEnabled()[1])
         wave._point((one.sceneBoundingRect().center(),))
         self.assertTrue(wave.cursor_lines[1][0].isVisible())
         wave.cursor_button.click()
@@ -515,6 +521,52 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(wave.cursor.text(), "")
         wave.cursor_button.click()
         self.assertEqual(wave.cursor.text(), wave.cursor_hint)
+
+    def test_pan_reaches_edge_and_resumes_with_zoomed_width(self):
+        wave = self.window.wave
+        store = SampleStore(self.window.signals, capacity=32)
+        wave.apply(self.window.signals, store, origin=0.0)
+        wave.plot_choices["ch05"].setCurrentIndex(1)
+        store.append([("ch01", 1, 2, 2.0), ("ch05", 1, -2, -2.0)])
+        wave.capture_state(True, True)
+        one, two = wave.plots[1].vb, wave.plots[2].vb
+        wave.mouse_modes.button(2).click()
+        one.showAxRect(QRectF(0, -1, 4, 2), padding=0)
+        wave.mouse_modes.button(2).click()
+
+        QTest.qWait(25)
+        viewport = wave.chart.viewport()
+        start = wave.chart.mapFromScene(one.sceneBoundingRect().center())
+        finish = start - start.__class__(40, 0)
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, finish, delay=20)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=finish)
+        bounds = one.viewRange()[0]
+        self.assertGreater(bounds[0], 0)
+        self.assertAlmostEqual(bounds[1] - bounds[0], 4)
+        self.assertEqual(two.viewRange()[0], bounds)
+        self.assertEqual(wave.following, {1: False, 2: False})
+
+        store.append([("ch01", bounds[1] - 0.25, 3, 3.0)])
+        wave.refresh()
+        self.assertEqual(one.viewRange()[0], bounds)
+        self.assertAlmostEqual(wave.curves["ch01"].xData[-1], bounds[1] - 0.25)
+        store.append([("ch01", bounds[1], 4, 4.0)])
+        wave.refresh()
+        self.assertTrue(all(wave.following.values()))
+        store.append([("ch01", bounds[1] + 2, 5, 5.0)])
+        wave.refresh()
+        np.testing.assert_allclose(one.viewRange()[0], np.array(bounds) + 2)
+        self.assertEqual(two.viewRange()[0], one.viewRange()[0])
+
+        wave.link_x.setChecked(False)
+        one.setXRange(0, 1, padding=0)
+        wave._manual_range(1, [True, False])
+        store.append([("ch01", bounds[1] + 3, 2, 2.0)])
+        wave.refresh()
+        self.assertEqual(one.viewRange()[0], [0, 1])
+        np.testing.assert_allclose(two.viewRange()[0], np.array(bounds) + 3)
+        self.assertEqual(wave.following, {1: False, 2: True})
 
     def test_pcan_curve_appearance_survives_restart(self):
         self.window.mode_box.setCurrentIndex(self.window.mode_box.findData("pcan"))
@@ -644,9 +696,6 @@ class DesktopTests(unittest.TestCase):
         self.wait(wave.group_filter.isVisible)
         panel = wave.tree.parentWidget()
         self.assertFalse(panel.findChildren(QSpinBox))
-        self.assertEqual([label.text() for label in panel.findChildren(QLabel) if label.buddy() is wave.fps],
-                         ["刷新率"])
-        self.assertEqual([wave.fps.itemText(index) for index in range(wave.fps.count())], ["30 FPS", "60 FPS"])
         self.assertEqual(wave.group_filter.itemText(0), "全部 CAN ID")
 
         all_channels = [f"ch{i:02}" for i in range(1, 10)]
@@ -671,20 +720,16 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(all(item.checkState(0) == Qt.CheckState.Checked for item in wave.items.values()))
         self.assertEqual(len(wave._visible()), 8)
         positions = [item.mapTo(wave, item.rect().center()) for item in
-                     (wave.select_all, wave.deselect_all, wave.start)]
+                     (wave.select_all, wave.deselect_all, wave.capture)]
         self.assertLess(positions[0].x(), positions[1].x())
         self.assertEqual(positions[0].y(), positions[1].y())
         self.assertGreater(positions[0].y(), positions[2].y())
         self.assertIs(wave.select_all.parentWidget(), wave.tree.parentWidget())
-        controls = (wave.start, wave.stop, wave.pause, wave.clear)
-        self.assertEqual([button.mapTo(wave, button.rect().center()).x() for button in controls],
-                         sorted(button.mapTo(wave, button.rect().center()).x() for button in controls))
         self.assertTrue(wave.record.isCheckable())
         self.assertFalse(hasattr(wave, "export"))
         self.assertEqual(wave.fit.text(), "全部数据")
-        self.assertLess(wave.mouse_modes.button(3).x(), wave.fit_x.x())
-        self.assertLess(wave.fit_x.x(), wave.fit_y.x())
         self.assertLess(wave.fit_y.x(), wave.fit.x())
+        self.assertLess(wave.fit.x(), wave.live_view.x())
         self.assertFalse(hasattr(wave, "region_button"))
         self.window.tabs.setCurrentWidget(self.window.parameters)
         theme = self.window.theme_box
@@ -707,14 +752,18 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(APPLICATION.palette().color(QPalette.ColorRole.Window).name(), "#000000")
         self.assertEqual(wave.chart.backgroundBrush().color().name(), "#000000")
 
-    def test_two_wave_toolbar_rows_stay_in_the_middle_module(self):
+    def test_six_wave_toolbar_rows_in_left_panel(self):
         window = self.window
         wave = window.wave
-        window.tabs.setCurrentWidget(wave)
         left, center, right = (wave.splitter.widget(i) for i in range(3))
-        first = (wave.start, wave.stop, wave.pause, wave.clear, wave.auto, wave.window)
-        second = (*wave.mouse_modes.buttons(), wave.fit_x, wave.fit_y, wave.fit, wave.cursor_button)
-        buttons = first[:4] + second
+        rows = (
+            (wave.capture, wave.clear),
+            wave.mouse_modes.buttons(),
+            (wave.fit_y, wave.fit, wave.live_view),
+            (wave.cursor_button, wave.link_x),
+            (wave.group_filter, wave.window),
+            (wave.select_all, wave.deselect_all),
+        )
         for theme in ("dark", "light"):
             window.theme_box.setCurrentIndex(window.theme_box.findData(theme))
             for width in (1330, window.minimumWidth()):
@@ -722,41 +771,109 @@ class DesktopTests(unittest.TestCase):
                 APPLICATION.processEvents()
                 self.assertEqual(left.y(), center.y())
                 self.assertEqual(right.y(), center.y())
-                self.assertIs(wave.tools_scroll.parentWidget(), center)
-                self.assertTrue(center.rect().contains(wave.tools_scroll.geometry()))
-                self.assertLess(wave.tools_scroll.geometry().bottom(), wave.plot_splitter.y())
-                self.assertEqual(len({button.height() for button in buttons}), 1)
-                for row in (first, second):
-                    positions = [item.mapTo(wave.view_tools, item.rect().center()) for item in row]
+                self.assertEqual(wave.chart.size(), center.size())
+                self.assertEqual(len({control.height() for row in rows for control in row}), 1)
+                previous_y = -1
+                for row in rows:
+                    self.assertTrue(all(control.parentWidget() is left for control in row))
+                    self.assertTrue(all(left.rect().contains(control.geometry()) for control in row))
+                    positions = [control.geometry().center() for control in row]
                     self.assertEqual([point.x() for point in positions], sorted(point.x() for point in positions))
-                    self.assertLessEqual(max(point.y() for point in positions) - min(point.y() for point in positions), 1)
-                self.assertLess(wave.start.mapTo(wave.view_tools, wave.start.rect().center()).y(),
-                                wave.fit.mapTo(wave.view_tools, wave.fit.rect().center()).y())
-                if width == 1330:
-                    self.assertEqual(wave.tools_scroll.horizontalScrollBar().maximum(), 0)
+                    self.assertEqual(len({point.y() for point in positions}), 1)
+                    self.assertGreater(positions[0].y(), previous_y)
+                    previous_y = positions[0].y()
+                self.assertGreater(wave.tree.y(), previous_y)
+        self.assertEqual(wave.window.currentText(), "显示时间 10s")
+        self.assertEqual([button.text() for button in rows[2]], ["适应 Y 轴", "全部数据", "实时视图"])
+        self.assertFalse(wave.live_view.isCheckable())
+        self.assertTrue(wave.link_x.isChecked())
 
-    def test_fit_x_keeps_y_and_fits_visible_buffered_times(self):
+    def test_show_all_data_keeps_y_and_covers_the_cache(self):
         wave = self.window.wave
         store = SampleStore(self.window.signals)
         wave.apply(self.window.signals, store)
         wave.plot_choices["ch05"].setCurrentIndex(1)
         samples = [(key, wave.origin + time, 100, 100.0)
-                   for key, time in (("ch01", 1), ("ch01", 4), ("ch02", 6), ("ch05", 2), ("ch05", 5))]
+                   for key, time in (("ch02", 1), ("ch01", 4), ("ch05", 2), ("ch05", 5), ("ch01", 8))]
         store.append(samples)
         wave.items["ch02"].setCheckState(0, Qt.CheckState.Unchecked)
-        wave.pause.click()
+        wave.link_x.setChecked(False)
         for group, plot in wave.plots.items():
             plot.setRange(xRange=(2, 3), yRange=(-10 * group, 10 * group), padding=0)
         y_ranges = {group: plot.viewRange()[1] for group, plot in wave.plots.items()}
-        store.append([("ch01", wave.origin + 8, 220, 220.0)])
         wave.mouse_modes.button(3).click()
-        wave.fit_x.click()
+        wave.fit.click()
         self.assertEqual(wave.mouse_modes.checkedId(), -1)
         self.assertEqual({group: plot.viewRange()[1] for group, plot in wave.plots.items()}, y_ranges)
-        self.assertEqual(wave.plots[1].viewRange()[0], [1.0, 4.0])
-        self.assertEqual(wave.plots[2].viewRange()[0], [2.0, 5.0])
         self.assertFalse(any(wave.following.values()))
-        self.assertFalse(wave.auto.isChecked())
+        self.assertTrue(all(plot.viewRange()[0] == [1.0, 8.0] for plot in wave.plots.values()))
+
+    def test_live_view_resumes_capture_with_selected_span_and_no_new_capture_request(self):
+        wave = self.window.wave
+        store = SampleStore(self.window.signals, capacity=32)
+        wave.apply(self.window.signals, store, origin=0.0)
+        wave.plot_choices["ch05"].setCurrentIndex(1)
+        store.append([("ch01", 1, 2, 2.0), ("ch01", 60, 4, 4.0), ("ch05", 60, 50, 50.0),
+                      ("ch01", 65, 0, float("nan"), 65, None, 1, 0, True)])
+        wave.capture_state(True, True)
+        wave.window.setCurrentIndex(wave.window.findData(5))
+        wave.fit.click()
+        self.assertEqual(wave.plots[1].viewRange()[0], [1, 65])
+        wave.mouse_modes.button(2).click()
+        requests = []
+        wave.capture_requested.connect(requests.append)
+        timer_id = self.window.timer.timerId()
+
+        wave.live_view.click()
+        self.assertEqual(wave.mouse_modes.checkedId(), -1)
+        self.assertEqual(wave.plots[1].viewRange(), [[55, 60], [-10, 10]])
+        self.assertEqual(wave.plots[2].viewRange(), [[55, 60], [-10, 56]])
+        self.assertTrue(wave.capturing and all(wave.following.values()))
+        wave.refresh()
+        self.assertEqual(wave.plots[1].viewRange()[0], [55, 60])
+        store.append([("ch01", 62, 5, 5.0)])
+        wave.refresh()
+        self.assertTrue(all(plot.viewRange()[0] == [57, 62] for plot in wave.plots.values()))
+
+        wave.link_x.setChecked(False)
+        wave.plots[1].setXRange(1, 3, padding=0)
+        wave._manual_range(1, [True, False])
+        self.assertFalse(wave.following[1])
+        wave.live_view.click()
+        self.assertTrue(all(plot.viewRange()[0] == [57, 62] for plot in wave.plots.values()))
+        self.assertTrue(all(wave.following.values()))
+        self.assertFalse(requests)
+        self.assertEqual(self.window.timer.timerId(), timer_id)
+        self.assertEqual(list(store.snapshot(keys=["ch01"])["ch01"]["time"]), [1, 60, 65, 62])
+
+    def test_live_view_while_stopped_expands_only_the_visible_limits_once(self):
+        wave = self.window.wave
+        store = SampleStore(self.window.signals, capacity=32)
+        wave.apply(self.window.signals, store, origin=0.0)
+        wave.plot_choices["ch05"].setCurrentIndex(1)
+        wave.link_x.setChecked(False)
+        wave.plots[1].setXRange(20, 25, padding=0)
+        wave.live_view.click()
+        self.assertEqual(wave.plots[1].viewRange(), [[20, 25], [-10, 10]])
+
+        store.append([("ch01", 2, 3, 3.0)])
+        wave.live_view.click()
+        self.assertTrue(all(plot.viewRange()[0] == [0, 10] for plot in wave.plots.values()))
+        store.append([("ch01", 20, 1000, 1000.0), ("ch01", 58, 0, 1000.0, 58, None, 1, 0, True),
+                      ("ch01", 60, -30, -30.0), ("ch05", 59, 1, 1.0),
+                      ("ch05", 65, 0, float("inf"))])
+        wave.plots[2].setYRange(-100, 100, padding=0)
+        wave.mouse_modes.button(3).click()
+        count = wave.count
+        wave.live_view.click()
+        self.assertEqual(wave.mouse_modes.checkedId(), -1)
+        self.assertEqual(wave.plots[1].viewRange(), [[50, 60], [-34, 10]])
+        self.assertEqual(wave.plots[2].viewRange(), [[50, 60], [-100, 100]])
+        self.assertEqual(wave.curves["ch01"].xData[-1], 60)
+        self.assertFalse(wave.capturing or any(wave.following.values()))
+        wave.refresh()
+        self.assertEqual(wave.count, count)
+        self.assertEqual(wave.plots[1].viewRange()[0], [50, 60])
 
     def test_fit_y_keeps_x_and_uses_only_the_visible_curves_in_time_range(self):
         wave = self.window.wave
@@ -770,7 +887,7 @@ class DesktopTests(unittest.TestCase):
                 ("ch05", wave.origin + index, 100, 100.0),
             ])
         wave.items["ch02"].setCheckState(0, Qt.CheckState.Unchecked)
-        wave.auto.setChecked(False)
+        wave.capture_state(True, True)
         for plot in wave.plots.values():
             plot.setXRange(1.2, 2.5, padding=0)
         x_ranges = {group: plot.viewRange()[0] for group, plot in wave.plots.items()}
@@ -781,11 +898,84 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual({group: plot.viewRange()[0] for group, plot in wave.plots.items()}, x_ranges)
         self.assertEqual(wave.following, follow)
         low, high = wave.plots[1].viewRange()[1]
-        self.assertAlmostEqual(low, 12, places=4)
-        self.assertAlmostEqual(high, 25, places=4)
+        self.assertAlmostEqual(low, 11.35, places=4)
+        self.assertAlmostEqual(high, 25.65, places=4)
         low, high = wave.plots[2].viewRange()[1]
         self.assertLess(low, 100)
         self.assertGreater(high, 100)
+        y_ranges = {group: plot.viewRange()[1] for group, plot in wave.plots.items()}
+        before = wave.plots[1].viewRange()[0]
+        store.append([("ch01", wave.origin + 21, 20000, 20000.0)])
+        wave.refresh()
+        self.assertEqual(wave.plots[1].viewRange()[0], [11.0, 21.0])
+        self.assertNotEqual(wave.plots[1].viewRange()[0], before)
+        self.assertEqual(wave.plots[1].viewRange()[1][0], y_ranges[1][0])
+        self.assertGreater(wave.plots[1].viewRange()[1][1], 20000)
+        self.assertEqual(wave.plots[2].viewRange()[1], y_ranges[2])
+        self.assertTrue(all(wave.following.values()))
+        wave.fit_y.click()
+        self.assertEqual(wave.plots[2].viewRange()[1], y_ranges[2])
+
+    def test_y_expansion_uses_visible_finite_samples_and_keeps_independent_ranges(self):
+        wave = self.window.wave
+        store = SampleStore(self.window.signals, capacity=32)
+        wave.apply(self.window.signals, store, origin=0.0)
+        wave.plot_choices["ch05"].setCurrentIndex(1)
+        wave.items["ch02"].setCheckState(0, Qt.CheckState.Unchecked)
+        wave.capture_state(True, True)
+        one, two = wave.plots[1], wave.plots[2]
+        store.append([("ch01", 0.999, 999, 999.0), ("ch01", 1, 4, 4.0), ("ch01", 3, 0, np.nan),
+                      ("ch01", 4, 0, np.inf), ("ch02", 5, 1000, 1000.0), ("ch05", 11, -4, -4.0)])
+        wave.refresh()
+        self.assertEqual(one.viewRange(), [[1, 11], [-10, 10]])
+        self.assertEqual(two.viewRange(), one.viewRange())
+
+        store.append([("ch01", 12, 20, 20.0), ("ch03", 12, 30, 30.0), ("ch05", 12, -20, -20.0)])
+        with patch.object(one, "setYRange", wraps=one.setYRange) as set_range:
+            wave.refresh()
+            set_range.assert_called_once_with(-10, 34.0, padding=0)
+        self.assertEqual(two.viewRange()[1], [-23, 10])
+        store.append([("ch01", 13, -30, -30.0), ("ch01", 14, 40, 40.0)])
+        wave.refresh()
+        self.assertEqual(one.viewRange()[1], [-37, 47])
+
+        store.append([("ch01", 14.5, 2, 2.0), ("ch01", 25, 2, 2.0)])
+        wave.refresh()
+        self.assertEqual(one.viewRange()[1], [-37, 47])
+        x_range = one.viewRange()[0]
+        wave.fit_y.click()
+        self.assertEqual(one.viewRange(), [x_range, [1.98, 2.02]])
+        self.assertEqual(two.viewRange()[1], [-23, 10])
+        self.assertTrue(wave.capturing and all(wave.following.values()))
+
+    def test_y_drag_defers_expansion_while_live_x_keeps_rolling(self):
+        wave = self.window.wave
+        store = SampleStore(self.window.signals, capacity=32)
+        wave.apply(self.window.signals, store, origin=0.0)
+        wave.capture_state(True, True)
+        plot = wave.plots[1]
+        wave.mouse_modes.button(3).click()
+        QTest.qWait(25)
+        viewport = wave.chart.viewport()
+        box = plot.vb.sceneBoundingRect()
+        start = wave.chart.mapFromScene(box.center())
+        finish = wave.chart.mapFromScene(box.bottomRight() * 0.8 + box.center() * 0.2)
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, finish, delay=20)
+        self.assertEqual(plot.vb.drag_axes, (False, True))
+        store.append([("ch01", 12, 40, 40.0)])
+        wave.refresh()
+        self.assertEqual(plot.viewRange(), [[2, 12], [-10, 10]])
+        self.assertEqual(wave.curves["ch01"].xData[-1], 12)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=finish)
+        self.assertEqual(plot.vb.drag_axes, (False, False))
+        bottom, top = plot.viewRange()[1]
+        self.assertLess(top, 10)
+        wave.refresh()
+        self.assertEqual(plot.viewRange()[0], [2, 12])
+        self.assertEqual(plot.viewRange()[1][0], bottom)
+        self.assertGreater(plot.viewRange()[1][1], 40)
+        self.assertTrue(wave.capturing and wave.following[1])
 
     def test_double_click_wave_measurement_and_toggle(self):
         wave = self.window.wave
@@ -793,6 +983,8 @@ class DesktopTests(unittest.TestCase):
         wave.apply(self.window.signals, store)
         wave.plot_choices["ch05"].setCurrentIndex(1)
         wave.window.setCurrentIndex(0)
+        wave.link_x.setChecked(False)
+        wave.capture_state(True, True)
         t = np.arange(101) / 100
         values = 80 - 100 * t
         store.append([("ch01", wave.origin + at, int(value), value) for at, value in zip(t, values)])
@@ -831,7 +1023,7 @@ class DesktopTests(unittest.TestCase):
         wave.clear.click()
         self.assertFalse(measurement.points)
 
-    def test_analysis_selection_toggle_fft_and_pause(self):
+    def test_analysis_selection_toggle_fft_and_clear(self):
         wave = self.window.wave
         store = SampleStore(self.window.signals)
         wave.apply(self.window.signals, store)
@@ -870,14 +1062,8 @@ class DesktopTests(unittest.TestCase):
         panel.calculate.click()
         self.wait(lambda: panel.spectrum is not None)
         self.assertEqual(panel.spectrum.points, 512)
-        wave.pause.click()
         store.append([("ch01", start + 5, 900, 900)])
         wave._refresh_analysis()
-        self.assertEqual(panel.result.samples, len(t))
-        panel.calculate.click()
-        self.wait(lambda: panel.spectrum is not None)
-        self.assertEqual(panel.spectrum.end_offset, 0)
-        wave.pause.click()
         self.assertEqual(panel.result.samples, len(t) + 1)
         panel.calculate.click()
         self.wait(lambda: panel.spectrum is not None)
@@ -908,8 +1094,7 @@ class DesktopTests(unittest.TestCase):
             panel.fft.click()
             wave.refresh()
         fft.assert_not_called()
-        self.assertEqual(wave.following, {1: True, 2: True})
-        wave.auto.setChecked(False)
+        self.assertEqual(wave.following, {1: False, 2: False})
         wave.plots[2].setXRange(2.1, 3.9, padding=0)
         wave.plots[2].setYRange(-5, 5, padding=0)
         panel.fft_start.setText("0.1")
@@ -948,7 +1133,7 @@ class DesktopTests(unittest.TestCase):
         restored = MainWindow(QSettings(str(self.directory / "profiles.ini"), QSettings.Format.IniFormat))
         try:
             self.assertTrue(restored.wave.workspace_error)
-            self.assertEqual(restored.wave.layout_choice.currentIndex(), 1)
+            self.assertEqual(restored.wave.signal_by_id["ch01"].plot, 2)
             self.assertTrue(restored.wave.link_x.isChecked())
             self.assertFalse(restored.wave.curves["ch01"].isVisible())
             self.assertTrue((self.directory / "sim-workspace-damaged.json").exists())
@@ -1148,58 +1333,67 @@ class DesktopTests(unittest.TestCase):
             self.wait(lambda: all(c.xData is not None and len(c.xData) >= 2 for c in page.curves.values()))
             self.disconnect()
 
-    def test_hide_pause_collect_and_resume(self):
-        self.connect()
-        wave = self.window.wave
-        self.wait(lambda: len(wave.cursor_cache) == 8)
-        key = self.window.signals[0].id
-        other = self.window.signals[1].id
-        wave.items[key].setCheckState(0, Qt.CheckState.Unchecked)
-        self.assertFalse(wave.curves[key].isVisible())
-        self.assertTrue(wave.curves[other].isVisible())
-        QTest.mouseClick(wave.pause, Qt.MouseButton.LeftButton)
-        self.assertEqual(wave.pause.text(), "恢复显示")
-        before = float(wave.curves[other].xData[-1])
-        first = self.window.session.rx
-        self.wait(lambda: self.window.session.rx >= first + 40)
-        self.assertEqual(float(wave.curves[other].xData[-1]), before)
-        wave.items[key].setCheckState(0, Qt.CheckState.Checked)
-        self.assertTrue(wave.curves[key].isVisible())
-        QTest.mouseClick(wave.pause, Qt.MouseButton.LeftButton)
-        self.assertEqual(wave.pause.text(), "暂停显示")
-        self.wait(lambda: wave.curves[other].xData[-1] > before)
-        self.disconnect()
+    def test_capture_clear_preserves_state_and_other_can_traffic(self):
+        self.connect(capture=False)
+        window, wave, session = self.window, self.window.wave, self.window.session
+        self.wait(lambda: session.rx >= 40)
+        self.assertIsNone(wave.store.end_time())
+        self.assertEqual(wave.capture.text(), "开始")
+        play_icon = wave.capture.icon().cacheKey()
+        self.assertTrue(wave.capture.isEnabled())
+        wave.capture.click()
+        self.wait(lambda: wave.capturing and len(wave.cursor_cache) == 8)
+        self.assertEqual(wave.capture.text(), "停止")
+        self.assertNotEqual(wave.capture.icon().cacheKey(), play_icon)
+        key = window.signals[0].id
+        before = wave.store.end_time()
         wave.clear.click()
-        self.assertTrue(all(len(data) == 0 for data in self.window.session.samples.snapshot().values()))
+        self.wait(lambda: wave.store.snapshot(keys=[key])[key].size > 1
+                  and wave.store.snapshot(keys=[key])[key]["time"][0] > before)
+        self.assertTrue(wave.capturing and all(wave.following.values()))
+
+        wave.capture.click()
+        self.wait(lambda: not wave.capturing)
+        end, frames, refreshes = wave.store.end_time(), session.rx, wave.count
+        self.wait(lambda: session.rx >= frames + 40)
+        self.assertEqual(wave.count, refreshes)
+        self.assertEqual(wave.store.end_time(), end)
+        self.assertTrue(session.is_alive())
+        self.assertEqual(session.tx, 0)
+        window.parameters.table.selectRow(0)
+        window.parameters.read_selected.click()
+        self.wait(lambda: window.parameters.model.rows[0].device is not None)
+        wave.clear.click()
+        self.wait(lambda: wave.store.end_time() is None and not wave.cursor_cache)
+        self.assertFalse(wave.capturing or any(wave.following.values()))
+        self.assertTrue(all(curve.xData is None for curve in wave.curves.values()))
 
     def test_start_resumes_live_view_without_duplicate_capture_or_losing_buffer(self):
         self.connect()
         window, wave = self.window, self.window.wave
-        session = window.session
-        store = wave.store
+        session, store = window.session, wave.store
         key = window.signals[0].id
         self.wait(lambda: len(store.snapshot(keys=[key])[key]) >= 2)
         first_sample = store.snapshot(keys=[key])[key][0]["time"]
-        wave.window.setCurrentIndex(1)
-        wave.pause.click()
-        wave.mouse_modes.button(2).click()
-        wave.auto.setChecked(False)
-        self.assertTrue(wave.start.isEnabled())
+        plot = wave.plots[1]
+        plot.setRange(xRange=(3, 4), yRange=(-35000, 35000), padding=0)
+        wave._manual_range(1, [True, False])
+        before = plot.viewRange()
         with patch.object(session, "enqueue", wraps=session.enqueue) as enqueue:
-            wave.start.click()
-            wave.start.click()
-            enqueue.assert_not_called()
-            self.assertTrue(wave.started and wave.auto.isChecked())
-            self.assertEqual(wave.pause.text(), "暂停显示")
-            self.assertEqual(wave.mouse_modes.checkedId(), -1)
-            self.assertAlmostEqual(np.ptp(wave.plots[1].viewRange()[0]), 5)
-            wave.stop.click()
+            wave.capture.click()
+            wave.capture.click()
             self.wait(lambda: not wave.capturing)
-            wave.pause.click()
-            wave.start.click()
-            wave.start.click()
+            self.assertEqual(plot.viewRange(), before)
+            wave.window.setCurrentIndex(wave.window.findData(5))
+            wave.mouse_modes.button(2).click()
+            self.assertEqual(plot.viewRange(), before)
+            wave.capture.click()
+            wave.capture.click()
             self.wait(lambda: wave.capturing)
             self.assertEqual([call.args for call in enqueue.call_args_list], [("capture", False), ("capture", True)])
+        self.assertEqual(wave.mouse_modes.checkedId(), -1)
+        self.assertEqual(plot.viewRange(), [[0, 5], before[1]])
+        self.assertTrue(wave.following[1])
         self.assertIs(window.session, session)
         self.assertIs(wave.store, store)
         self.assertEqual(store.snapshot(keys=[key])[key][0]["time"], first_sample)

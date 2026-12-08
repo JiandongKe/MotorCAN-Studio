@@ -34,11 +34,12 @@ def main():
         window.toggle_connection()
         maximum_gap = 0
         start = previous = monotonic()
-        ui_ticks = window.ticks
         results = []
 
         def heartbeat():
             nonlocal previous, maximum_gap
+            if not window.wave.capturing and window.wave.capture.isEnabled():
+                window.wave.capture.click()
             now = monotonic()
             maximum_gap = max(maximum_gap, now - previous)
             previous = now
@@ -49,7 +50,7 @@ def main():
                 frames_per_second = rx / elapsed
                 plotted = sum(curve.xData is not None and len(curve.xData) > 0
                               for curve in window.wave.curves.values())
-                renders = window.ticks - ui_ticks
+                renders = window.wave.count
                 maximum_gap_ms = maximum_gap * 1000
                 print(f"elapsed={elapsed:.2f}s rx={rx} rx_rate={frames_per_second:.1f}/s "
                       f"gui_refreshes={renders} mean_gui_fps={renders/elapsed:.2f} "

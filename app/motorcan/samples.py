@@ -1,4 +1,5 @@
 """Thread-safe bounded waveform history."""
+from math import isfinite
 from threading import Lock
 
 import numpy as np
@@ -15,6 +16,7 @@ class Ring:
         self.cursor = self.count = 0
         self.minimum = self.maximum = self.latest = None
         self.last_time = self.last_received = None
+        self.valid_time = self.valid_index = None
         self.time_ordered = True
 
     def append(self, timestamp, raw, value, received=None, wall=None, sequence=-1, segment=0, missing=False):
@@ -22,6 +24,11 @@ class Ring:
             self.time_ordered = False
         self.last_time = timestamp
         received = timestamp if received is None else received
+        if (not missing and isfinite(timestamp) and isfinite(value)
+                and (self.valid_time is None or timestamp >= self.valid_time)):
+            self.valid_time, self.valid_index = timestamp, self.cursor
+        elif self.valid_index == self.cursor:
+            self.valid_index = None
         self.data[self.cursor] = (timestamp, raw, value, received, float("nan") if wall is None else wall,
                                   sequence, segment, missing)
         self.cursor = (self.cursor + 1) % len(self.data)
@@ -54,12 +61,24 @@ class Ring:
         for span in spans:
             out = view[index:index + len(span)]
             out["time"] = span["time"]
-            out["value"] = span["value"]
+            out["value"] = np.where(span["missing"], np.nan, span["value"])
             index += len(span)
         return view
 
     def stats(self):
         return self.latest, self.minimum, self.maximum
+
+    def valid_end_time(self):
+        if self.valid_index is None and self.valid_time is not None:
+            # The cached sample was overwritten. Recompute from the remaining slots.
+            rows = self.data[:self.count]
+            times = rows["time"]
+            valid = ~rows["missing"] & np.isfinite(times) & np.isfinite(rows["value"])
+            self.valid_time = None
+            if valid.any():
+                self.valid_index = int(np.argmax(np.where(valid, times, -np.inf)))
+                self.valid_time = float(times[self.valid_index])
+        return self.valid_time
 
 
 class SampleStore:
@@ -101,6 +120,7 @@ class SampleStore:
                 ring.cursor = ring.count = 0
                 ring.latest = ring.minimum = ring.maximum = None
                 ring.last_time = ring.last_received = None
+                ring.valid_time = ring.valid_index = None
                 ring.time_ordered = True
             self.latest_time = None
             self.invalid.clear()
@@ -111,13 +131,22 @@ class SampleStore:
             return {key: self.rings[key].copy(cutoff, stop, display=display) for key in keys}
 
     def start_time(self):
+        return self.time_bounds()[0]
+
+    def time_bounds(self):
         with self.lock:
-            return min((ring.data[(ring.cursor - ring.count) % len(ring.data)]["time"]
-                        for ring in self.rings.values() if ring.count), default=0)
+            start = min((ring.data[(ring.cursor - ring.count) % len(ring.data)]["time"]
+                         for ring in self.rings.values() if ring.count), default=0)
+            return start, self.latest_time
 
     def end_time(self):
         with self.lock:
             return self.latest_time
+
+    def valid_end_time(self):
+        with self.lock:
+            times = (ring.valid_end_time() for ring in self.rings.values())
+            return max((timestamp for timestamp in times if timestamp is not None), default=None)
 
     def time_and_stats(self):
         with self.lock:

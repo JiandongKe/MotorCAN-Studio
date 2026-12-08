@@ -27,7 +27,7 @@ class AnalysisPanel(QGroupBox):
     fft_completed = Signal(object)
 
     def __init__(self):
-        super().__init__("信号分析")
+        super().__init__(objectName="signalAnalysis")
         self.trusted_time = True
         self.fft_revision = 0
         self.fft_worker = None
@@ -37,11 +37,13 @@ class AnalysisPanel(QGroupBox):
         self.spectrum_signal = None
         self.chart_theme = "dark"
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
+        layout.addWidget(QLabel("信号分析", objectName="waveHeading"))
         self.channel = QComboBox()
         self.channel.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.channel.setMinimumContentsLength(7)
-        self.channel.setToolTip("选择一个信号进行分析，也可单击上方信号行")
+        self.channel.setToolTip("选择一个信号进行分析，也可单击左侧信号行")
         selection = QHBoxLayout()
         selection.addWidget(self.channel, 1)
         self.fft = QCheckBox("启用 FFT")

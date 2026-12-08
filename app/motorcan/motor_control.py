@@ -190,8 +190,11 @@ class MotorControlPanel(QGroupBox):
         layout.addLayout(form)
 
         actions = QHBoxLayout()
-        self.send_button = QPushButton("发送指令")
+        actions.setSpacing(6)
+        self.send_button = QPushButton("发送指令", objectName="motorSend")
         self.stop_button = QPushButton("立即停机", objectName="motorStop")
+        self.send_button.setFixedHeight(32)
+        self.stop_button.setFixedHeight(32)
         actions.addWidget(self.send_button, 1)
         actions.addWidget(self.stop_button, 1)
         layout.addLayout(actions)

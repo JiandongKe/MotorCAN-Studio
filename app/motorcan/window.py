@@ -61,7 +61,7 @@ class MainWindow(QMainWindow):
         self.state_tone = "muted"
         self.session = None
         self.session_finished = True
-        self.capture_target = True
+        self.capture_pending = False
         self.simulated_rate = 200
         self.online = False
         self.monitor_revision = -1
@@ -118,6 +118,7 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.wave = WavePage(self.theme, self.settings)
+        self.statusBar().addWidget(self.wave.cursor, 1)
         self.parameters = ParameterPage()
         self.flash = FlashPage(self.settings)
         self.monitor = MonitorPage()
@@ -144,7 +145,7 @@ class MainWindow(QMainWindow):
         self.wave.motor.requested.connect(self.submit_motor)
         self.wave.motor.load(self.user_dir / "motor-control-options.json")
         self.wave.capture_requested.connect(self._capture)
-        self.wave.fps.currentIndexChanged.connect(self._set_fps)
+        self.wave.clear_requested.connect(self._clear_wave)
         self.parameters.batch.connect(self.submit)
         self.parameters.cancel_requested.connect(lambda: self.online and self._enqueue("cancel", None))
         self.parameters.parameters_changed.connect(self._save_parameters)
@@ -155,8 +156,7 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(33)
-        self.wave.fps.setCurrentIndex(1 if self.settings.value("window/fps", 30, type=int) == 60 else 0)
+        self.timer.start(round(1000 / 60))
         geometry = self.settings.value("window/geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
@@ -181,26 +181,30 @@ class MainWindow(QMainWindow):
         self.controls()
 
     def _show_wave_actions(self, index):
-        self.wave.workspace_actions.setVisible(self.tabs.widget(index) is self.wave)
+        showing_wave = self.tabs.widget(index) is self.wave
+        self.wave.workspace_actions.setVisible(showing_wave)
+        self.wave.cursor.setVisible(showing_wave)
 
     def _splitters(self):
         return (("wave", self.wave.splitter), ("parameters", self.parameters.splitter), ("monitor", self.monitor.split), ("flash", self.flash.splitter))
 
-    def _set_fps(self, *_):
-        fps = self.wave.fps.currentData()
-        self.timer.setInterval(round(1000 / fps))
-        self.settings.setValue("window/fps", fps)
-
     def _capture(self, enabled):
-        if not self.online or self.flash.busy:
+        if not self.online or self.flash.busy or self.capture_pending or self.wave.capturing == enabled:
             return
-        # 采集请求尚未收到应答时也按最后提交的状态去重。
-        if enabled != self.capture_target:
-            if not self._enqueue("capture", enabled):
-                return
-            self.capture_target = enabled
-        if enabled:
-            self.wave.start_live_view()
+        if self._enqueue("capture", enabled):
+            self.capture_pending = True
+            self.wave.capture.setEnabled(False)
+
+    def _clear_wave(self):
+        store = self.wave.store
+        if store is None:
+            return
+        if not self.session_finished and store is self.session.samples:
+            if self.online and not self.flash.busy:
+                self._enqueue("clear_wave", None)
+        else:
+            store.clear()
+            self.wave.clear_view()
 
     def _record(self, kind, enabled):
         if not self.online or self.flash.busy:
@@ -227,14 +231,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("暂无缓存，或已有导出任务正在运行", 4000)
             return
         store = self.wave.store
-        frozen = None if self.wave.started else self.wave.frozen.copy()
         signals = self.wave.signal_snapshot()
         path = self._output_path("records", "wave-cache", ".csv")
 
         def write():
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                export_wave(path, store.snapshot() if frozen is None else frozen, signals)
+                export_wave(path, store.snapshot(), signals)
             except (OSError, ValueError) as error:
                 self.export_completed.emit(f"波形导出失败 · {error}")
             else:
@@ -265,7 +268,7 @@ class MainWindow(QMainWindow):
             signals, store = result
             self.wave.apply(signals, store, origin=store.start_time(), offline=True)
             self.wave.analysis.trusted_time = False
-            self.wave._fit()
+            self.wave.show_all_data()
             self.statusBar().showMessage("离线波形已打开 · 保留缺口；CSV 的源端时基未验证。", 10000)
 
     def _export_result(self, message):
@@ -423,7 +426,9 @@ class MainWindow(QMainWindow):
         self.wave.replay.setEnabled(not active)
         self.monitor.connection(self.online)
         self.wave.motor.connection(self.online and not simulated and not flashing)
-        self.wave.capture_state(self.online and not flashing, self.online and self.session.capturing)
+        self.wave.capture_state(self.online and not flashing, self.online and self.wave.capturing,
+                                pending=self.capture_pending)
+        self.wave.clear.setEnabled(self.wave.store is not None and (self.online and not flashing or not active))
         self.wave.analysis.trusted_time = simulated
         self.monitor.setEnabled(not flashing)
         self.parameters.setEnabled(not flashing)
@@ -472,8 +477,8 @@ class MainWindow(QMainWindow):
         parameters = tuple(row.parameter for row in self.parameters.model.rows)
         previous = self.session
         self.session = Session(self.mode, channel, self.bitrate.currentData(), self.signals,
-                               parameters, self.spec, self.simulated_rate)
-        self.capture_target = self.session.capturing
+                               parameters, self.spec, self.simulated_rate, capture=False)
+        self.capture_pending = False
         if previous is not None and (previous.mode, previous.channel, previous.bitrate) == (
             self.mode, channel, self.session.bitrate
         ):
@@ -492,7 +497,6 @@ class MainWindow(QMainWindow):
         self.monitor.update_transmit({}, set())
         if same_capture:
             self.wave.analysis.reset_fft()
-            self.wave._resume()
         else:
             self.wave.apply(self.signals, self.session.samples)
             self.wave.load_last_workspace()
@@ -659,8 +663,10 @@ class MainWindow(QMainWindow):
                     else:
                         self.statusBar().clearMessage()
                 case "capture":
-                    self.wave.analysis.reset_fft()
-                    self.wave.capture_state(self.online and not self.flash.busy, event[1])
+                    self.capture_pending = False
+                    self.wave.capture_state(self.online and not self.flash.busy, self.online and event[1])
+                case "wave_cleared":
+                    self.wave.clear_view()
                 case "recording":
                     _, kind, path, error = event
                     if self.recording_paths.get(kind) == path:
@@ -677,6 +683,7 @@ class MainWindow(QMainWindow):
                     self.session.join()
                     self.session_finished = True
                     self.online = False
+                    self.capture_pending = False
                     if self.parameters.model.busy:
                         self.parameters.event_update(("aborted", self.parameters.progress.value(),
                                                       self.parameters.progress.maximum(),

@@ -203,6 +203,19 @@ class CoreTests(unittest.TestCase):
         store.clear()
         self.assertIsNone(store.time_and_stats()[0])
 
+    def test_valid_end_time_ignores_gaps_nonfinite_values_and_overwritten_samples(self):
+        store = SampleStore(profile()[0], capacity=3)
+        store.append([("ch01", 10, 1, 1.0), ("ch01", 8, 2, 2.0), ("ch01", 6, 3, 3.0),
+                      ("ch02", 7, 4, 4.0)])
+        self.assertEqual(store.valid_end_time(), 10)
+        store.append([("ch01", 11, 0, 500.0, 11, None, 1, 0, True)])
+        self.assertEqual(store.end_time(), 11)
+        self.assertEqual(store.valid_end_time(), 8)
+        store.append([("ch01", 12, 0, float("inf")), ("ch01", 13, 0, float("nan"))])
+        self.assertEqual(store.valid_end_time(), 7)
+        store.clear()
+        self.assertIsNone(store.valid_end_time())
+
 
 if __name__ == "__main__":
     unittest.main()

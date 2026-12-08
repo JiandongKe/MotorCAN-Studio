@@ -23,7 +23,7 @@ UI_THEMES = {
         disabled="#728698", disabled_bg="#1D2934", base="#111A23",
         alternate="#16212C", grid="#273746", selection="#24536C",
         header="#233241", scroll="#56748B", success="#82E6A0", warning="#F9BD70",
-        warning_bg="#47361C", error="#FF8E98",
+        warning_bg="#47361C", error="#FF8E98", stop_disabled="#432831",
     ),
     "light": dict(
         window="#EDF2F7", text="#203449", title="#142538", muted="#50657B",
@@ -33,7 +33,7 @@ UI_THEMES = {
         disabled="#607284", disabled_bg="#E4EBF2", base="#FCFDFE",
         alternate="#EDF3F8", grid="#CFD9E4", selection="#CAE2F4",
         header="#E1EBF5", scroll="#849DB6", success="#14643D", warning="#865100",
-        warning_bg="#FFF0D4", error="#AD2836",
+        warning_bg="#FFF0D4", error="#AD2836", stop_disabled="#F2DADD",
     ),
     "black": dict(
         window="#000000", text="#E6EEF5", title="#FFFFFF", muted="#ACBAC8",
@@ -43,7 +43,7 @@ UI_THEMES = {
         disabled="#82909D", disabled_bg="#101316", base="#030405",
         alternate="#101316", grid="#252C33", selection="#20445C",
         header="#1B2229", scroll="#627584", success="#90E9A7", warning="#FFC17D",
-        warning_bg="#463219", error="#FF9AA5",
+        warning_bg="#463219", error="#FF9AA5", stop_disabled="#3B252B",
     ),
 }
 
@@ -100,20 +100,26 @@ QPushButton, QLineEdit, QComboBox, QSpinBox {
     min-height: 20px;
 }
 QPushButton:hover { background: $hover; }
-QPushButton#plotMode:checked, QPushButton#plotCursor:checked {
+QPushButton#plotMode:checked, QPushButton#plotCursor:checked, QPushButton#plotLink:checked {
     background: $pressed; border-color: $focus;
 }
 QPushButton#primary { background: $primary; border-color: $primary_hover; color: white; font-weight: 600; }
 QPushButton#primary:hover { background: $primary_hover; }
+QPushButton#waveCapture:enabled, QPushButton#motorSend:enabled {
+    background: $primary; border-color: $primary_hover; color: white; font-weight: 600;
+}
+QPushButton#waveCapture:enabled:hover, QPushButton#motorSend:enabled:hover { background: $primary_hover; }
 QPushButton#motorStop:enabled { background: #B42332; border-color: #B42332; color: white; font-weight: 600; }
 QPushButton#motorStop:enabled:hover { background: #8F1C29; }
 QPushButton:disabled, QComboBox:disabled, QLineEdit:disabled { color: $disabled; border-color: $border; background: $disabled_bg; }
+QPushButton#motorSend:disabled { background: $pressed; }
+QPushButton#motorStop:disabled { background: $stop_disabled; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: $focus; }
 QComboBox QAbstractItemView { background: $control; selection-background-color: $selection; }
 QGroupBox { border: 1px solid $border; border-radius: 6px; margin-top: 12px; padding: 10px 8px 6px; }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-QGroupBox#motorControl { margin-top: 0; padding: 0; }
-QLabel#motorHeading { color: $title; font-weight: 700; }
+QGroupBox#waveSignals, QGroupBox#signalAnalysis, QGroupBox#motorControl { margin-top: 0; padding: 0; }
+QLabel#motorHeading, QLabel#waveHeading { color: $title; font-size: 11pt; font-weight: 700; }
 QGroupBox#motorControl QPushButton, QGroupBox#motorControl QComboBox, QGroupBox#motorControl QSpinBox {
     min-height: 18px; padding: 3px 6px;
 }
@@ -145,17 +151,10 @@ QMenu::item:selected { background: $selection; color: $text; }
 QProgressBar { border: 1px solid $control_border; border-radius: 4px; text-align: center; min-width: 110px; }
 QProgressBar::chunk { background: $focus; }
 QSplitter::handle { background: $border; }
-QScrollArea#waveTools QPushButton, QScrollArea#waveTools QComboBox {
+QGroupBox#waveSignals QPushButton, QGroupBox#waveSignals QComboBox,
+QGroupBox#signalAnalysis QPushButton, QGroupBox#signalAnalysis QComboBox, QGroupBox#signalAnalysis QLineEdit {
     min-height: 18px; padding: 3px 6px;
 }
-QScrollArea#waveTools QScrollBar:horizontal { height: 9px; background: $panel; }
-QScrollArea#waveTools QScrollBar::handle:horizontal {
-    background: $scroll; min-width: 28px; border-radius: 4px;
-}
-QScrollArea#waveTools QScrollBar::add-line:horizontal,
-QScrollArea#waveTools QScrollBar::sub-line:horizontal { width: 0; }
-QScrollArea#waveTools QScrollBar::add-page:horizontal,
-QScrollArea#waveTools QScrollBar::sub-page:horizontal { background: transparent; }
 QToolTip { background: $header; color: $text; border: 1px solid $control_border; }
 """)
 

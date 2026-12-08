@@ -33,6 +33,12 @@ def main():
         window.tabs.setCurrentWidget(window.wave)
         window.toggle_connection()
 
+        def start_capture():
+            if window.online:
+                window.wave.capture.click()
+            elif not window.session_finished:
+                QTimer.singleShot(20, start_capture)
+
         def finish():
             steady = window.session.steady_snapshot()
             curves = window.wave.curves
@@ -48,6 +54,7 @@ def main():
             )
             window.close()
 
+        QTimer.singleShot(0, start_capture)
         QTimer.singleShot(1800, finish)
     return app.exec()
 
