@@ -2,13 +2,13 @@
 from collections import Counter
 from dataclasses import replace
 import json
-from math import isfinite
+from math import isfinite, ulp
 from pathlib import Path
 from time import monotonic
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QPointF, QSettings, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QSettings, QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QColorDialog, QComboBox, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
@@ -17,11 +17,11 @@ from PySide6.QtWidgets import (
 )
 
 from .analysis_panel import AnalysisPanel
-from .config import load_signals, write_json
+from .config import MAX_PLOT_GROUPS, load_signals, write_json
 from .motor_control import MotorControlPanel
 from .protocol import STEADY_IDS, STEADY_OFFSETS, STEADY_PERIOD
 from .theme import CHART_THEMES, chart_curve_color, style_chart_axes
-from .wave_measure import PlotMeasurement, nearest_sample
+from .wave_measure import MeasurementPanel, PlotMeasurement, SamplePoint, nearest_trace_sample
 
 
 class ScopeViewBox(pg.ViewBox):
@@ -29,8 +29,19 @@ class ScopeViewBox(pg.ViewBox):
         super().__init__()
         self.drag_axes = (False, False)
         self.y_wheel_until = 0.0
+        self.measure_hit = self.measure_move = None
+        self.measure_marker = None
 
     def mouseDragEvent(self, event, axis=None):
+        if axis is None and event.button() == Qt.MouseButton.LeftButton and self.measure_hit is not None:
+            if event.isStart():
+                self.measure_marker = self.measure_hit(event.buttonDownScenePos())
+            if self.measure_marker is not None:
+                self.measure_move(self.measure_marker, event.scenePos())
+                event.accept()
+                if event.isFinish():
+                    self.measure_marker = None
+                return
         x, y = self.mouseEnabled()
         self.drag_axes = (x and axis != 1, y and axis != 0)
         try:
@@ -84,6 +95,9 @@ class WavePage(QWidget):
         self.origin = monotonic()
         self.count = 0
         self.plots, self.curves, self.cursor_lines, self.measurements = {}, {}, {}, {}
+        self.measurement_points = []
+        self.measurement_group = None
+        self.measurement_overlay = self.measurement_readout = None
         self.following = {}
         self.waiting_for_edge = set()
         self.x_ranges = {}
@@ -146,8 +160,7 @@ class WavePage(QWidget):
                 control.setFixedHeight(29)
                 row.addWidget(control, 1)
             toolbar.addLayout(row)
-        self.cursor_hint = "双击曲线标记 A/B。"
-        self.cursor = QLabel(self.cursor_hint)
+        self.cursor = QLabel()
         self.cursor.setTextFormat(Qt.TextFormat.PlainText)
         self.cursor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.cursor.setObjectName("muted")
@@ -168,10 +181,25 @@ class WavePage(QWidget):
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._signal_menu)
         self.analysis = AnalysisPanel()
+        self.analysis_timer = QTimer(self, interval=200, singleShot=True)
+        self.analysis_timer.timeout.connect(self._refresh_analysis)
         self.analysis.changed.connect(self._refresh_analysis)
         self.analysis.fft_requested.connect(self._calculate_fft)
         self.tree.currentItemChanged.connect(self._select_analysis)
         toolbar.addWidget(self.tree, 1)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(5)
+        left_layout.addWidget(signal_box, 1)
+        self.measurement_panel = MeasurementPanel()
+        self.measurement_panel.clear.clicked.connect(self._clear_measurement)
+        left_layout.addWidget(self.measurement_panel)
+        left_scroll = QScrollArea()
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left)
+        left_scroll.setMinimumWidth(left.minimumSizeHint().width() + left_scroll.verticalScrollBar().sizeHint().width())
 
         metrics = QHBoxLayout()
         self.metric_cards = []
@@ -237,19 +265,18 @@ class WavePage(QWidget):
         self.motor = MotorControlPanel()
         self.motor.status_message.connect(self.status_message)
         side_layout.addWidget(self.motor)
-        side_layout.addWidget(self.analysis, 1)
-        self.cursor_summary = QLabel(objectName="muted", wordWrap=True)
-        self.cursor_summary.setTextFormat(Qt.TextFormat.PlainText)
-        self.cursor_summary.hide()
-        side_layout.addWidget(self.cursor_summary)
-        self.analysis.results.setMaximumHeight(260)
-        side_layout.addWidget(self.analysis.results, 1)
-        splitter.addWidget(signal_box)
+        side_layout.addWidget(self.analysis)
+        side_layout.addWidget(self.analysis.fft_panel, 1)
+        side_layout.addStretch()
+        splitter.addWidget(left_scroll)
         splitter.addWidget(plot_container)
         side_scroll = QScrollArea()
+        # Keep mouse clicks on the stop button from committing the adjacent speed editor.
+        side_scroll.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         side_scroll.setFrameShape(QFrame.Shape.NoFrame)
         side_scroll.setWidgetResizable(True)
-        side_scroll.setMinimumWidth(max(self.motor.minimumSizeHint().width(), self.analysis.minimumSizeHint().width())
+        side_scroll.setMinimumWidth(max(widget.minimumSizeHint().width() for widget in
+                                        (self.motor, self.analysis, self.analysis.fft_panel))
                                     + side_scroll.verticalScrollBar().sizeHint().width())
         side_scroll.setWidget(side)
         splitter.addWidget(side_scroll)
@@ -257,7 +284,7 @@ class WavePage(QWidget):
         splitter.setSizes([340, 790, 350])
         splitter.setStretchFactor(1, 1)
         self.splitter = splitter
-        for button, panel in zip(self.panel_buttons, (signal_box, side_scroll)):
+        for button, panel in zip(self.panel_buttons, (left_scroll, side_scroll)):
             button.toggled.connect(panel.setVisible)
         layout.addLayout(metrics)
         layout.addWidget(splitter, 1)
@@ -286,6 +313,7 @@ class WavePage(QWidget):
                 for group in self.plots:
                     self.following[group] = False
             self._redraw()
+            self._refresh_analysis()
         self._update_signal_values()
 
     def _filter_signals(self, *_):
@@ -451,6 +479,7 @@ class WavePage(QWidget):
             if (not key or not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int
                     or not 1 <= pair[0] <= 4 or type(pair[1]) is not bool):
                 raise ValueError(f"信号 {key} 的布局或可见性无效")
+            pair[0] = min(pair[0], MAX_PLOT_GROUPS)
         return config
 
     def _read_workspace(self, key):
@@ -481,6 +510,7 @@ class WavePage(QWidget):
                 self.items[key].setCheckState(0, Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
 
     def close_charts(self):
+        self.analysis_timer.stop()
         self.mouse_proxy.disconnect()
         self.chart.scene().sigMouseClicked.disconnect(self._measure_click)
         for plot in self.plots.values():
@@ -490,8 +520,7 @@ class WavePage(QWidget):
                 plot.close()
         self.chart.clear()
         self.chart.close()
-        self.analysis.spectrum_chart.getViewBox().close()
-        self.analysis.spectrum_chart.close()
+        self.analysis.close_spectrum()
 
     def set_theme(self, key):
         self.theme = key
@@ -509,9 +538,11 @@ class WavePage(QWidget):
                           units="s", color=theme["text"])
             for line in self.cursor_lines[group]:
                 line.setPen(pg.mkPen(theme["axis"], style=Qt.PenStyle.DashLine))
-            self.measurements[group].set_theme(theme)
+            self.measurements[group].set_theme(key)
         for signal in self.signal_by_id.values():
             self._style_signal(signal)
+        self.measurement_panel.set_theme(key)
+        self._refresh_measurement()
 
     def _style_signal(self, signal):
         custom = "color" in self.appearance.get(signal.id, {})
@@ -621,6 +652,7 @@ class WavePage(QWidget):
             index = self.analysis.channel.findData(key)
             if index >= 0:
                 self.analysis.channel.setItemText(index, f"{name} · {signal.unit}" if signal.unit else name)
+            self._refresh_measurement()
 
     def _signal_menu(self, at):
         item = self.tree.itemAt(at)
@@ -682,6 +714,7 @@ class WavePage(QWidget):
         if color.isValid():
             self._save_appearance(key, color=color.name())
             self._style_signal(self.signal_by_id[key])
+            self._refresh_measurement()
 
     def _receive_visibility(self, *_):
         available = tuple(self.signal_by_id.values())
@@ -692,13 +725,14 @@ class WavePage(QWidget):
         self._filter_signals()
         self.analysis.set_signals(available)
         self._sync_plot_groups()
-        for group in self.plots:
-            self._show_measurement(group)
         self._clear_cursor()
         self._redraw()
+        self._queue_analysis()
 
     def apply(self, signals, store, *, origin=None, offline=False):
         self.offline = offline
+        self.analysis.reset_fft()
+        self._clear_measurement()
         self.waiting_for_edge.clear()
         self.clear.setEnabled(store is not None)
         if signals and signals == self.signals and origin is None:
@@ -720,7 +754,6 @@ class WavePage(QWidget):
         for key, curve in self.curves.items():
             self.plots[previous_signals[key].plot].removeItem(curve)
         for group in self.plots:
-            self.measurements[group].points.clear()
             self.following[group] = self.capturing
         self.tree.blockSignals(True)
         self.tree.clear()
@@ -743,7 +776,7 @@ class WavePage(QWidget):
             self.tree.setItemWidget(item, 1, color_cell)
             self.color_buttons[signal.id] = swatch
             choice = QComboBox()
-            for group in range(1, 5):
+            for group in range(1, MAX_PLOT_GROUPS + 1):
                 choice.addItem(str(group), group)
             choice.setCurrentIndex(signal.plot - 1)
             choice.currentIndexChanged.connect(lambda index, key=signal.id: self._move_signal(key, index + 1))
@@ -777,10 +810,15 @@ class WavePage(QWidget):
         plot.hideButtons()
         plot.setRange(xRange=(0, self._window()), yRange=(-10, 10), padding=0)
         plot.vb.sigRangeChangedManually.connect(lambda changed: self._manual_range(group, changed))
+        plot.vb.sigXRangeChanged.connect(lambda *_: self._analysis_range_changed(group))
         self.plots[group] = plot
         self.following[group] = self.capturing
         self.x_ranges[group] = tuple(plot.vb.targetRange()[0])
         self.measurements[group] = PlotMeasurement(plot)
+        plot.vb.measure_hit = self.measurements[group].marker_at
+        plot.vb.measure_move = lambda index, position: self._drag_measurement(group, index, position)
+        plot.vb.sigRangeChanged.connect(lambda *_: self._measurement_range_changed(group))
+        plot.vb.sigResized.connect(lambda *_: self._measurement_range_changed(group))
         lines = (pg.InfiniteLine(angle=90), pg.InfiniteLine(angle=0))
         for line in lines:
             plot.addItem(line, ignoreBounds=True)
@@ -789,7 +827,7 @@ class WavePage(QWidget):
 
     def _move_signal(self, key, group):
         signal = self.signal_by_id[key]
-        if signal.plot == group:
+        if signal.plot == group or not 1 <= group <= MAX_PLOT_GROUPS:
             return
         if group not in self.plots:
             self._create_plot(group)
@@ -800,11 +838,9 @@ class WavePage(QWidget):
         self.plots[group].addItem(curve)
         self.signal_by_id[key] = replace(signal, plot=group)
         self.cursor_cache.pop(key, None)
-        points = self.measurements[signal.plot].points
-        points[:] = [point for point in points if point.signal != key]
         self._sync_plot_groups()
-        self._show_measurement(signal.plot)
         self._redraw()
+        self._queue_analysis()
 
     def _sync_plot_groups(self):
         groups = {signal.plot for key, signal in self.signal_by_id.items() if self.curves[key].isVisible()}
@@ -934,7 +970,7 @@ class WavePage(QWidget):
         for lines in self.cursor_lines.values():
             for line in lines:
                 line.hide()
-        self.cursor.setText(self.cursor_hint if self.cursor_button.isChecked() else "")
+        self.cursor.clear()
         self.cursor.setToolTip("")
 
     def _visibility(self, item, column):
@@ -943,7 +979,6 @@ class WavePage(QWidget):
             if key in self.curves:
                 self.curves[key].setVisible(item.checkState(0) == Qt.CheckState.Checked)
                 self._sync_plot_groups()
-                self._show_measurement(self.signal_by_id[key].plot)
                 self._redraw()
 
     def _check_signals(self, checked):
@@ -955,28 +990,58 @@ class WavePage(QWidget):
                 item.setCheckState(0, state)
                 self.curves[key].setVisible(checked)
         self._sync_plot_groups()
-        for group in self.plots:
-            self._show_measurement(group)
         self._clear_cursor()
         self._redraw()
 
-    def _show_measurement(self, group):
-        measurement = self.measurements[group]
-        signal = self.signal_by_id[measurement.points[0].signal] if measurement.points else None
-        visible = signal is not None and group in self.open_groups and self.curves[signal.id].isVisible()
-        measurement.update(visible, signal.unit if signal else "", self.plots[group].vb)
-        if visible:
-            first = measurement.points[0]
-            text = f"{signal.name}  ·  A  {first.time:.6g} s / {first.value:.6g} {signal.unit}"
-            if len(measurement.points) == 2:
-                second = measurement.points[1]
-                text += (f"\nB  {second.time:.6g} s / {second.value:.6g} {signal.unit}"
-                         f"\nΔt  {second.time - first.time:+.6g} s  ·  ΔY  {second.value - first.value:+.6g} {signal.unit}")
-            self.cursor_summary.setText(text)
-            self.cursor_summary.show()
-        elif not any(item.dots.isVisible() for item in self.measurements.values()):
-            self.cursor_summary.clear()
-            self.cursor_summary.hide()
+    def _clear_measurement(self):
+        self.measurement_points.clear()
+        for plot in self.plots.values():
+            plot.vb.measure_marker = None
+        self._refresh_measurement()
+
+    def _refresh_measurement(self):
+        points = self.measurement_points
+        signal = self.signal_by_id.get(points[0].signal) if points else None
+        name, color, unit, group = None, None, "", None
+        coordinates, valid, times = (), (), ()
+        if signal is not None:
+            name, unit = signal.name, signal.unit
+            curve = self.curves[signal.id]
+            color = curve.opts["pen"].color()
+            coordinates = tuple((point.time - self.origin, point.value * signal.scale) for point in points)
+            valid = self.store.samples_retained(signal.id, [point.identity for point in points])
+            times = tuple(point.time for point in points)
+            if signal.plot in self.open_groups and curve.isVisible():
+                group = signal.plot
+        readout = name, color, unit, coordinates, valid, times
+        if readout != self.measurement_readout:
+            self.measurement_panel.show_points(*readout)
+            self.measurement_readout = readout
+        overlay = coordinates, valid, times, unit
+        if group != self.measurement_group:
+            if self.measurement_group is not None:
+                self.measurements[self.measurement_group].hide()
+            self.measurement_group = group
+            self.measurement_overlay = None
+        if group is not None and overlay != self.measurement_overlay:
+            self.measurement_overlay = overlay
+            self._measurement_range_changed(group)
+
+    def _measurement_range_changed(self, group):
+        if group == self.measurement_group and self.measurement_overlay is not None:
+            self.measurements[group].update(*self.measurement_overlay)
+
+    def _drag_measurement(self, group, index, position):
+        if group != self.measurement_group or index >= len(self.measurement_points):
+            return
+        box = self.plots[group].vb
+        left, right = (self.origin + value for value in box.viewRange()[0])
+        at = self.origin + box.mapSceneToView(position).x()
+        signal = self.measurement_points[index].signal
+        sample = self.store.nearest_sample(signal, min(max(left, at), right), left, right)
+        if sample is not None:
+            self.measurement_points[index] = SamplePoint(signal, *sample)
+            self._refresh_measurement()
 
     def _measure_click(self, event):
         if not event.double() or event.button() != Qt.MouseButton.LeftButton:
@@ -986,21 +1051,35 @@ class WavePage(QWidget):
             box = self.plots[group].vb
             if not box.sceneBoundingRect().contains(position):
                 continue
-            measurement = self.measurements[group]
-            if not measurement.toggle_at(position, box):
-                curves = [(key, self.curves[key]) for key in self._visible()
-                          if self.signal_by_id[key].plot == group]
-                point = nearest_sample(curves, box, position)
-                if point is None:
+            if self.store is None:
+                return
+            waiting_for_b = len(self.measurement_points) == 1
+            bound = self.measurement_points[0].signal if waiting_for_b else None
+            curves = [(key, self.cursor_cache[key]) for key in self._visible() if key in self.cursor_cache
+                      and self.signal_by_id[key].plot == group and (bound is None or bound == key)]
+            picked = nearest_trace_sample(curves, box, position)
+            if picked is None:
+                if waiting_for_b:
+                    self.status_message.emit("请在 A 点所在曲线上选择 B 点")
+                else:
                     self._reset_view()
-                    event.accept()
-                    return
-                measurement.append(point)
+                event.accept()
+                return
+            key, time, value = picked
+            scale = self.signal_by_id[key].scale
+            at = self.origin + time
+            tolerance = 2 * max(ulp(self.origin), ulp(at))
+            # 光标命中的是绘图降采样前的点，再以缓存的实际样点标识绑定测量。
+            sample = self.store.nearest_sample(key, at, at - tolerance, at + tolerance, value / scale if scale else None)
+            if sample is not None:
+                if not waiting_for_b:
+                    self.measurement_points.clear()
+                self.measurement_points.append(SamplePoint(key, *sample))
                 affected = self.open_groups if self.link_x.isChecked() else (group,)
                 for linked_group in affected:
                     self.following[linked_group] = False
                 self.waiting_for_edge.difference_update(affected)
-            self._show_measurement(group)
+                self._refresh_measurement()
             event.accept()
             return
 
@@ -1008,34 +1087,47 @@ class WavePage(QWidget):
         key = current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None
         self.analysis.select(key)
 
-    def _calculate_fft(self, start, stop):
+    def _analysis_view(self):
         signal = self.signal_by_id.get(self.analysis.channel.currentData())
-        if signal is None:
-            return
-        data = self._analysis_samples(signal.id, self.origin + start)
-        if data is not None and len(data):
-            times = data["time"] - self.origin
-            # Epoch-based timestamps lose up to half an ULP when stored. Keep
-            # samples recorded exactly at either manually entered boundary.
-            tolerance = np.spacing(self.origin) / 2
-            data = data[(times >= start - tolerance) & (times <= stop + tolerance)]
-        self.analysis.calculate_fft(signal, data, (start, stop), self.origin)
+        bounds = None
+        if signal is not None and signal.plot in self.open_groups:
+            bounds = tuple(self.plots[signal.plot].viewRange()[0])
+        return signal, bounds
 
-    def _analysis_samples(self, key, cutoff=None):
-        if key is None or self.store is None:
+    def _calculate_fft(self):
+        signal, bounds = self._analysis_view()
+        if signal is not None and bounds is not None:
+            self.analysis.calculate_fft(signal, self._analysis_samples(signal, bounds), bounds)
+
+    def _analysis_samples(self, signal, bounds):
+        if signal is None or bounds is None or self.store is None:
             return None
-        return self.store.snapshot(cutoff=cutoff, keys=[key], display=True)[key]
+        # 只复制当前通道的原始采样，包括丢点与采集段标记。
+        left, right = (self.origin + coordinate for coordinate in bounds)
+        data = self.store.snapshot(left, [signal.id], right)[signal.id]
+        data["time"] -= self.origin
+        return data
+
+    def _analysis_range_changed(self, group):
+        signal = self.signal_by_id.get(self.analysis.channel.currentData())
+        if signal is not None and signal.plot == group:
+            self._queue_analysis()
+
+    def _queue_analysis(self):
+        signal, bounds = self._analysis_view()
+        self.analysis.set_view(signal, bounds)
+        if signal is not None and not self.analysis_timer.isActive():
+            self.analysis_timer.start()
 
     def _refresh_analysis(self):
-        key = self.analysis.channel.currentData()
-        item = self.items.get(key)
+        self.analysis_timer.stop()
+        signal, bounds = self._analysis_view()
+        item = self.items.get(signal.id) if signal is not None else None
         if self.tree.currentItem() is not item:
             self.tree.blockSignals(True)
             self.tree.setCurrentItem(item)
             self.tree.blockSignals(False)
-        end = self.store.end_time() if self.store is not None else None
-        cutoff = end - self._window() if end is not None else None
-        self.analysis.refresh(self.signal_by_id.get(key), self._analysis_samples(key, cutoff), self._window())
+        self.analysis.refresh(signal, self._analysis_samples(signal, bounds), bounds)
 
     def _window_changed(self, *_):
         if self.capturing:
@@ -1047,9 +1139,7 @@ class WavePage(QWidget):
         self.cursor_cache.clear()
         for curve in self.curves.values():
             curve.setData([], [])
-        for group, measurement in self.measurements.items():
-            measurement.points.clear()
-            self._show_measurement(group)
+        self._clear_measurement()
         self._clear_cursor()
         self.analysis.reset_fft()
         self._update_signal_values()
@@ -1080,13 +1170,14 @@ class WavePage(QWidget):
         if self.capturing and end is not None and self.open_groups:
             latest = end - self.origin
             if self.link_x.isChecked():
-                if not any(self.plots[group].vb.drag_axes[0] for group in self.open_groups):
+                if not any(self.plots[group].vb.drag_axes[0] or self.plots[group].vb.measure_marker is not None
+                           for group in self.open_groups):
                     master = min(self.open_groups)
                     if self._advance_x(master, latest):
                         self._sync_x(master)
             else:
                 for group in self.open_groups:
-                    if not self.plots[group].vb.drag_axes[0]:
+                    if not self.plots[group].vb.drag_axes[0] and self.plots[group].vb.measure_marker is None:
                         self._advance_x(group, latest)
 
         keys = self._visible()
@@ -1099,6 +1190,8 @@ class WavePage(QWidget):
             samples.update(self.store.snapshot(self.origin + left - 0.01, visible,
                                                self.origin + right + 0.01, display=True))
         self._draw(samples, keys, expand_y=expand_y)
+        if self.measurement_points:
+            self._refresh_measurement()
 
     def refresh(self):
         if not self.capturing:
@@ -1106,12 +1199,13 @@ class WavePage(QWidget):
         self.count += 1
         if self.count % 12 == 1:
             self._update_signal_values()
-            if self.analysis.channel.currentData() is not None:
-                self._refresh_analysis()
         now = monotonic()
         expand_y = {group for group in self.open_groups if not self.plots[group].vb.drag_axes[1]
+                    and self.plots[group].vb.measure_marker is None
                     and now >= self.plots[group].vb.y_wheel_until}
         self._redraw(expand_y=expand_y)
+        if self.analysis.channel.currentData() is not None:
+            self._queue_analysis()
 
     def _draw(self, samples, keys, *, expand_y):
         views = {}
@@ -1197,7 +1291,7 @@ class WavePage(QWidget):
         if not self.cursor_button.isChecked():
             return
         point = event[0]
-        label = self.cursor_hint
+        label = ""
         for group in self.open_groups:
             plot = self.plots[group]
             vertical, horizontal = self.cursor_lines[group]

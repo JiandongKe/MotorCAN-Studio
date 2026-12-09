@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from can_flash import APP_END, APP_START, BOOT_BITRATE, load_hex_image
+from can_flash import APP_END, APP_START, BOOT_BITRATE, TARGET_CHIP, load_hex_image
 from zlib import crc32
 from .config import (
     CONFIG_DIR, Parameter, boolean, fixed_protocol, fixed_signals, integer, load_parameters, records,
@@ -124,7 +124,6 @@ class MainWindow(QMainWindow):
         self.monitor = MonitorPage()
         self.parameters.file_directory = str(self.user_dir / "backups")
         self.monitor.file_directory = str(self.user_dir / "records")
-        self.flash.log_directory = self.user_dir / "logs"
         # Keep the saved page IDs stable when the visible tab order changes.
         self._saved_pages = (self.wave, self.parameters, self.flash, self.monitor)
         for widget, label in ((self.wave, "实时波形监控"), (self.parameters, "EEPROM 参数管理"),
@@ -137,6 +136,7 @@ class MainWindow(QMainWindow):
 
         self.monitor.transmit.connect(self.submit_raw)
         self.monitor.view_changed.connect(self._monitor_view)
+        self.monitor.clear_requested.connect(self._clear_monitor)
         self.monitor.recording.connect(lambda enabled: self._record("trace", enabled))
         self.wave.record_requested.connect(lambda enabled: self._record("wave", enabled))
         self.wave.export_requested.connect(self._export_wave)
@@ -266,8 +266,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"波形回放失败 · {result}", 10000)
         elif self.session_finished and not self.exit_pending:
             signals, store = result
-            self.wave.apply(signals, store, origin=store.start_time(), offline=True)
             self.wave.analysis.trusted_time = False
+            self.wave.apply(signals, store, origin=store.start_time(), offline=True)
             self.wave.show_all_data()
             self.statusBar().showMessage("离线波形已打开 · 保留缺口；CSV 的源端时基未验证。", 10000)
 
@@ -277,6 +277,11 @@ class MainWindow(QMainWindow):
     def _monitor_view(self):
         self.monitor_revision = -1
         self.monitor._render()
+
+    def _clear_monitor(self):
+        if self.session is not None:
+            self.session.clear_monitor()
+        self.monitor_revision = -1
 
     @staticmethod
     def _settings():
@@ -419,17 +424,17 @@ class MainWindow(QMainWindow):
     def controls(self):
         active = not self.session_finished
         simulated = self.mode == "sim"
-        flashing = self.flash.busy
-        self.mode_box.setEnabled(not active)
+        flashing = self.flash.busy or self.flash.preflighting
+        self.mode_box.setEnabled(not active and not flashing)
         for widget in (self.channel, self.scan, self.bitrate):
-            widget.setEnabled(not active and not simulated)
+            widget.setEnabled(not active and not simulated and not flashing)
         self.wave.replay.setEnabled(not active)
         self.monitor.connection(self.online)
         self.wave.motor.connection(self.online and not simulated and not flashing)
+        self.wave.analysis.trusted_time = simulated and not self.wave.offline
         self.wave.capture_state(self.online and not flashing, self.online and self.wave.capturing,
                                 pending=self.capture_pending)
         self.wave.clear.setEnabled(self.wave.store is not None and (self.online and not flashing or not active))
-        self.wave.analysis.trusted_time = simulated
         self.monitor.setEnabled(not flashing)
         self.parameters.setEnabled(not flashing)
         self.connect_button.setEnabled(not flashing and
@@ -451,6 +456,7 @@ class MainWindow(QMainWindow):
         apply_application_theme(self.theme)
         self.wave.set_theme(self.theme)
         self.parameters.model.refresh()
+        self.flash.refresh_theme()
         self.set_state(self.state.text(), self.state_tone)
         self.settings.setValue("appearance/theme", self.theme)
 
@@ -460,7 +466,7 @@ class MainWindow(QMainWindow):
         self.state.setStyleSheet(f"color: {UI_THEMES[self.theme][tone]};")
 
     def toggle_connection(self):
-        if self.flash.busy:
+        if self.flash.busy or self.flash.preflighting:
             return
         if not self.session_finished:
             self.session.stop_requested.set()
@@ -510,7 +516,8 @@ class MainWindow(QMainWindow):
         if self.mode == "pcan":
             if getattr(self, "_preflight_thread", None) is not None or self.flash.busy:
                 return
-            self.flash.flash_button.setEnabled(False)
+            self.flash.begin(preflight=True)
+            self.controls()
             self.statusBar().showMessage("正在离线校验固件文件…")
             def prepare():
                 try:
@@ -527,22 +534,26 @@ class MainWindow(QMainWindow):
     def _confirm_flash(self, result):
         self._preflight_thread = None
         path, image, checksum, error = result
-        self.controls()
         if error:
             self.flash.finish(False, error)
+            self.controls()
             return
         if self.mode != "pcan" or self.exit_pending:
+            self.flash.dismiss_preflight()
+            self.controls()
             return
         channel = self.channel.currentText().strip()
         if not channel:
             self.flash.finish(False, "请选择 PCAN 通道。")
+            self.controls()
             return
         bitrate = self.bitrate.currentData()
         if bitrate != BOOT_BITRATE:
             self.flash.finish(False, f"请将 PCAN 波特率设为 {BOOT_BITRATE // 1000} kbit/s。")
+            self.controls()
             return
         text = (f"PCAN 通道：{channel} · {bitrate // 1000} kbit/s\n"
-                f"目标：兼容本协议的 TMS320F280039C 板卡\n文件：{path}\n"
+                f"目标：兼容本协议的 {TARGET_CHIP} 板卡\n文件：{path}\n"
                 f"字节地址：0x{APP_START:08X}–0x{APP_START + len(image) - 1:08X}，"
                 f"应用区上限 0x{APP_END - 1:08X}\n"
                 f"HEX 校验通过 · 镜像 CRC32 0x{checksum:08X}\n\n"
@@ -551,7 +562,11 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "确认单目标隔离烧录", text,
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                                 QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+            self.flash.preflighting = False
             self._start_flash((path, image, checksum))
+        else:
+            self.flash.dismiss_preflight()
+            self.controls()
 
     def _start_flash(self, path):
         if self.flash.busy:
@@ -559,13 +574,16 @@ class MainWindow(QMainWindow):
         unavailable = self._flash_unavailable()
         if unavailable:
             self.flash.finish(False, unavailable)
+            self.controls()
             return
         if self.parameters.model.busy:
             self.flash.finish(False, "请等待当前 EEPROM 读写完成，再开始烧录。")
+            self.controls()
             return
         if self.session_finished:
             if self.mode == "pcan" and not self.channel.currentText().strip():
                 self.flash.finish(False, "请选择或输入 PCAN 通道。")
+                self.controls()
                 return
             self.toggle_connection()
         self.flash.begin()
@@ -609,9 +627,8 @@ class MainWindow(QMainWindow):
             self._events()
             if self.ticks % 6 == 1:
                 showing_monitor = self.tabs.currentWidget() is self.monitor
-                rx, tx, errors, last, revision, rows = self.session.snapshot(
-                    self.monitor_revision if showing_monitor else None
-                )
+                revision_seen = self.monitor_revision if showing_monitor and self.monitor.live_updates else None
+                rx, tx, errors, last, revision, rows = self.session.snapshot(revision_seen)
                 now = monotonic()
                 then, previous_rx, previous_tx = self.rate_sample
                 elapsed = max(now - then, 0.001)
@@ -627,8 +644,7 @@ class MainWindow(QMainWindow):
                     "\n缺失按各 CAN ID 的序号独立统计，物理原因未知。")
                 if rows is not None:
                     self.monitor_revision = revision
-                    frames = self.session.recent_frames() if self.monitor.view_mode.currentIndex() else ()
-                    self.monitor.apply(rows, frames)
+                    self.monitor.apply(rows, self.session.monitor_history())
                 if showing_monitor:
                     self.monitor.update_transmit(*self.session.transmit_snapshot())
         if self.tabs.currentWidget() is self.wave:

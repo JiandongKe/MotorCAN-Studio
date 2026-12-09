@@ -1,25 +1,33 @@
 """Editable EEPROM settings, explicit writes, and Excel interchange."""
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QEvent, QModelIndex, QRegularExpression, QSortFilterProxyModel, QSignalBlocker, Qt, Signal,
+    QAbstractTableModel, QEvent, QModelIndex, QRegularExpression, QSortFilterProxyModel, QSignalBlocker, Qt, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QRegularExpressionValidator
+from PySide6.QtGui import QColor, QPalette, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QAbstractItemDelegate, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QSpinBox,
-    QStyledItemDelegate, QTableView, QVBoxLayout, QWidget, QSplitter, QGroupBox, QPlainTextEdit, QListWidget,
+    QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QScrollArea, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QTableView, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from .config import INT16_MAX, INT16_MIN, Parameter
-from .eeprom import Job, OUT_OF_RANGE_STATUS
+from .eeprom import EEPROM_INIT_TIMEOUT, Job, OUT_OF_RANGE_STATUS, is_eeprom_initialization
 from .parameter_excel import InputRangeError, input_integer, load_entries, save_workbook
 from .theme import current_colors
 
 WRITE_COLUMN = 3
 READ_COLUMN = 4
 STATUS_COLUMN = 6
+CENTER = Qt.AlignmentFlag.AlignCenter
+LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+COLUMN_ALIGNMENTS = (CENTER, LEFT, LEFT, RIGHT, RIGHT, CENTER, CENTER, CENTER, LEFT)
+COLUMN_WIDTHS = (50, 130, 66, 80, 76, 47, 94, 45, 127)
+FLEX_COLUMNS = (1, 8)
 ENTER_KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
 INDEX_HELP = "控制器协议分配的参数编号。导入后按 Excel 中的索引发送读写请求。"
 
@@ -33,6 +41,9 @@ class Row:
     error: str = ""
     range_error: str = ""
     device_status: int | None = None
+    initialized: bool = False
+    activity: str = ""
+    write_confirmation: object | None = None
 
     @property
     def can_write(self):
@@ -65,6 +76,8 @@ class ParameterModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return self.HEADERS[section]
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            return COLUMN_ALIGNMENTS[section]
         if orientation == Qt.Orientation.Horizontal and section == 0 and role == Qt.ItemDataRole.ToolTipRole:
             return INDEX_HELP
         return super().headerData(section, orientation, role)
@@ -75,27 +88,44 @@ class ParameterModel(QAbstractTableModel):
         row = self.rows[index.row()]
         spec = row.parameter
         column = index.column()
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return COLUMN_ALIGNMENTS[column]
         if role == Qt.ItemDataRole.ToolTipRole:
             parts = [spec.description, f"范围 {spec.minimum}～{spec.maximum}，默认 {spec.default}"]
             if column == 0:
                 parts.insert(0, INDEX_HELP)
+            text = self.data(index)
+            if text and text not in parts:
+                parts.insert(0, text)
             if column == WRITE_COLUMN:
                 parts.append("回车写入设备，离开单元格保留待写值")
             parts.extend((row.range_error, row.error))
             return "\n".join(part for part in parts if part)
         different = row.value is not None and row.device is not None and row.device != row.value
         pending = row.edited
-        if role == Qt.ItemDataRole.BackgroundRole and column in (WRITE_COLUMN, READ_COLUMN):
-            if different or (pending and column == WRITE_COLUMN):
-                return QColor(current_colors()["warning_bg"])
         out_of_range = bool(row.range_error) or row.device_status == OUT_OF_RANGE_STATUS
+        if role == Qt.ItemDataRole.BackgroundRole:
+            if out_of_range and column in (WRITE_COLUMN, STATUS_COLUMN):
+                return QColor(current_colors()["error_bg"])
+            if column == WRITE_COLUMN and (different or pending):
+                return QColor(current_colors()["warning_bg"])
         if role == Qt.ItemDataRole.ForegroundRole:
-            if (column == STATUS_COLUMN and out_of_range) or (column == READ_COLUMN and row.error):
+            if (column == STATUS_COLUMN and (out_of_range or row.error)) or (column == READ_COLUMN and row.error):
                 return QColor(current_colors()["error"])
+            if column == STATUS_COLUMN:
+                if row.initialized or row.write_confirmation is not None:
+                    return QColor(current_colors()["success"])
+                if row.activity:
+                    return QColor(current_colors()["focus"])
         if out_of_range:
             state = "超范围"
+        elif row.initialized:
+            state = "初始化成功"
+        elif row.write_confirmation is not None:
+            state = "写入成功"
         else:
-            state = row.error or ("待写入" if different or pending else "一致" if row.device is not None else "未读取")
+            state = row.activity or row.error or ("待写入" if different or pending else
+                                                 "一致" if row.device is not None else "未读取")
         raw = (spec.index, spec.name, spec.group, row.value, row.device, spec.unit or "—", state,
                "是" if spec.stored else "否", spec.description)[column]
         if role == self.SortRole:
@@ -139,6 +169,9 @@ class ParameterModel(QAbstractTableModel):
         row.range_error = ""
         row.error = ""
         row.device_status = None
+        row.initialized = False
+        row.activity = ""
+        row.write_confirmation = None
         self.notify(row.parameter.index)
 
     def add(self, parameters):
@@ -177,6 +210,15 @@ class ParameterDelegate(QStyledItemDelegate):
     def __init__(self, page):
         super().__init__(page)
         self.page = page
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if option.state & QStyle.StateFlag.State_Selected:
+            if index.data(Qt.ItemDataRole.BackgroundRole) is not None:
+                option.state &= ~QStyle.StateFlag.State_Selected
+            color = index.data(Qt.ItemDataRole.ForegroundRole)
+            if color is not None:
+                option.palette.setColor(QPalette.ColorRole.HighlightedText, color)
 
     def createEditor(self, parent, option, index):
         if index.column() != WRITE_COLUMN:
@@ -249,70 +291,150 @@ class ParameterPage(QWidget):
         self.model = None
         self.file_directory = ""
         layout = QVBoxLayout(self)
-        actions = QHBoxLayout()
-        self.read_button = QPushButton("读取全部")
-        self.download_button = QPushButton("写入全部")
+        actions = QGroupBox("操作按钮", objectName="compactModule")
+        action_layout = QVBoxLayout(actions)
+        action_layout.setContentsMargins(8, 6, 8, 8)
+        action_layout.setSpacing(5)
+        transactions = QHBoxLayout()
+        transactions.setSpacing(5)
+        self.read_button = QPushButton("读取全部", objectName="eepromAction")
+        self.download_button = QPushButton("写入全部", objectName="eepromWriteAll")
         self.read_button.clicked.connect(self.read_all)
         self.download_button.clicked.connect(self.write_all)
-        actions.addStretch()
-        self.modified_button = QPushButton("仅写修改项")
+        self.modified_button = QPushButton("仅写修改项", objectName="eepromAction")
         self.modified_button.clicked.connect(self.write_modified)
         for button in (self.read_button, self.modified_button, self.download_button):
-            actions.addWidget(button)
+            button.setFixedHeight(32)
+            transactions.addWidget(button, 1)
+        action_layout.addLayout(transactions)
+
+        files = QHBoxLayout()
+        files.setSpacing(5)
         self.file_buttons = []
         for name, action in (("新增参数", self.add_parameter), ("导入 Excel", self.import_excel),
-                             ("导出 / 备份 Excel", self.export_excel), ("比较备份", self.compare_files)):
+                             ("导出 / 备份 Excel", self.export_excel)):
             button = QPushButton(name)
+            button.setFixedHeight(32)
             button.clicked.connect(action)
             self.file_buttons.append(button)
-            actions.addWidget(button)
-        layout.addLayout(actions)
+            files.addWidget(button, 1)
+        action_layout.addLayout(files)
+        compare = QPushButton("比较备份")
+        compare.setFixedHeight(32)
+        compare.clicked.connect(self.compare_files)
+        self.file_buttons.append(compare)
+        action_layout.addWidget(compare)
+
+        center = QWidget()
+        center_layout = QVBoxLayout(center)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(6)
         filters = QHBoxLayout()
+        filters.setSpacing(5)
         self.search = QLineEdit(placeholderText="搜索参数、索引或说明")
         self.group = QComboBox()
         self.format = QComboBox()
         self.format.addItems(["十进制", "十六进制"])
+        self.search.setFixedHeight(32)
+        self.format.setFixedHeight(32)
         filters.addWidget(self.search, 1)
         self.difference_count = QLabel(objectName="muted")
         filters.addWidget(self.difference_count)
         filters.addWidget(self.format)
-        layout.addLayout(filters)
-        self.table = QTableView()
+        center_layout.addLayout(filters)
+        self.table = QTableView(objectName="eepromTable")
         self.table.verticalHeader().hide()
         self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        self.table.setHorizontalScrollMode(QTableView.ScrollMode.ScrollPerPixel)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table.setSortingEnabled(True)
         self.table.setTabKeyNavigation(True)
         self.table.setItemDelegate(ParameterDelegate(self))
         self.table.installEventFilter(self)
+        self._auto_widths = tuple(COLUMN_WIDTHS[column] for column in FLEX_COLUMNS)
+        self.table.viewport().installEventFilter(self)
+        center_layout.addWidget(self.table, 1)
         self.splitter = QSplitter()
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(5)
         groups = QGroupBox("参数分组")
+        groups.setMinimumWidth(126)
         groups_layout = QVBoxLayout(groups)
+        groups_layout.setContentsMargins(4, 4, 4, 4)
         self.group.setParent(groups)
         self.group.hide()
-        self.group_list = QListWidget()
-        self.group_list.currentRowChanged.connect(self.group.setCurrentIndex)
+        self.group_list = QTreeWidget(objectName="eepromGroups")
+        self.group_list.setColumnCount(2)
+        self.group_list.setHeaderHidden(True)
+        self.group_list.setRootIsDecorated(False)
+        self.group_list.setUniformRowHeights(True)
+        group_header = self.group_list.header()
+        group_header.setStretchLastSection(False)
+        group_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        group_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.group_list.currentItemChanged.connect(
+            lambda item, _: self.group.setCurrentIndex(self.group_list.indexOfTopLevelItem(item)) if item else None)
         groups_layout.addWidget(self.group_list)
         self.splitter.addWidget(groups)
-        self.splitter.addWidget(self.table)
-        self.splitter.setCollapsible(1, False)
-        detail = QGroupBox("参数详情")
+        self.splitter.addWidget(center)
+        detail = QGroupBox("参数详情", objectName="compactModule")
         detail_layout = QVBoxLayout(detail)
-        self.detail = QLabel(wordWrap=True)
-        self.detail.setTextFormat(Qt.TextFormat.PlainText)
-        detail_layout.addWidget(self.detail)
-        self.read_selected = QPushButton("读取选中参数")
+        detail_layout.setContentsMargins(8, 6, 8, 8)
+        detail_layout.setSpacing(6)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(3)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.detail_fields = []
+        for name in ("参数名称", "参数说明", "参数索引", "参数分组", "数据类型", "物理单位",
+                     "最小值", "最大值", "默认值", "是否存储"):
+            field = QLabel("—", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+            form.addRow(name, field)
+            self.detail_fields.append(field)
+        detail_layout.addLayout(form)
+        values = QFormLayout()
+        values.setHorizontalSpacing(10)
+        values.setVerticalSpacing(3)
+        self.detail_values = []
+        for name in ("当前读取值", "待写入值"):
+            value = QLabel("—", objectName="eepromValue", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+            self.detail_values.append(value)
+            values.addRow(QLabel(name, objectName="muted"), value)
+        detail_layout.addLayout(values)
+        detail_actions = QHBoxLayout()
+        detail_actions.setSpacing(5)
+        self.read_selected = QPushButton("读取选中参数", objectName="eepromAction")
+        self.read_selected.setFixedHeight(32)
         self.read_selected.clicked.connect(lambda: self._submit([Job(self._selected().parameter.index)]))
-        detail_layout.addWidget(self.read_selected)
+        detail_actions.addWidget(self.read_selected, 1)
         self.single = QPushButton("写入选中参数")
+        self.single.setFixedHeight(32)
         self.single.clicked.connect(lambda: self.write_one(self._selected().parameter.index))
-        detail_layout.addWidget(self.single)
+        detail_actions.addWidget(self.single, 1)
+        detail_layout.addLayout(detail_actions)
         self.restore = QPushButton("恢复为读取值")
+        self.restore.setFixedHeight(32)
         self.restore.clicked.connect(self.restore_value)
         detail_layout.addWidget(self.restore)
+        self.detail_note = QLabel(wordWrap=True, objectName="muted", textFormat=Qt.TextFormat.PlainText)
+        detail_layout.addWidget(self.detail_note)
         detail_layout.addStretch()
-        self.splitter.addWidget(detail)
-        self.splitter.setSizes([150, 870, 240])
+        detail_scroll = QScrollArea()
+        detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setMinimumWidth(260)
+        detail_scroll.setWidget(detail)
+        sidebar = QWidget()
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.setSpacing(6)
+        sidebar_layout.addWidget(actions)
+        sidebar_layout.addWidget(detail_scroll, 1)
+        self.splitter.addWidget(sidebar)
         self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([170, 800, 360])
         layout.addWidget(self.splitter, 1)
 
         footer = QHBoxLayout()
@@ -321,7 +443,7 @@ class ParameterPage(QWidget):
         self.status.setWordWrap(True)
         self.status.setObjectName("muted")
         footer.addWidget(self.status, 1)
-        self.progress = QProgressBar()
+        self.progress = QProgressBar(objectName="eepromProgress", format="%p% · %v/%m")
         footer.addWidget(self.progress)
         self.cancel = QPushButton("取消剩余项", toolTip="等待已发送的事务结束，已执行写入不会撤销")
         self.cancel.clicked.connect(self.cancel_requested)
@@ -333,6 +455,8 @@ class ParameterPage(QWidget):
         self.apply(())
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self.table.viewport():
+            self._fit_columns(event.size().width())
         if watched is self.table and event.type() == QEvent.Type.KeyPress and event.key() in ENTER_KEYS:
             index = self.table.currentIndex()
             if index.isValid() and index.column() == WRITE_COLUMN:
@@ -341,6 +465,18 @@ class ParameterPage(QWidget):
                     self.write_one(row.parameter.index)
                 return True
         return super().eventFilter(watched, event)
+
+    def _fit_columns(self, available):
+        header = self.table.horizontalHeader()
+        # 仅扩展仍使用自动宽度的列，尊重用户手动调整的宽度。
+        if tuple(header.sectionSize(column) for column in FLEX_COLUMNS) != self._auto_widths:
+            return
+        fixed = header.length() - sum(self._auto_widths)
+        extra = max(0, available - fixed - sum(COLUMN_WIDTHS[column] for column in FLEX_COLUMNS))
+        name_extra = extra * 55 // 100
+        self._auto_widths = COLUMN_WIDTHS[1] + name_extra, COLUMN_WIDTHS[8] + extra - name_extra
+        for column, width in zip(FLEX_COLUMNS, self._auto_widths):
+            header.resizeSection(column, width)
 
     def apply(self, parameters, *, targets=None, pending=None):
         old_model = self.model
@@ -362,9 +498,12 @@ class ParameterPage(QWidget):
         self.table.setModel(self.proxy)
         self.table.selectionModel().currentChanged.connect(self._show_detail)
         self.model.dataChanged.connect(self._show_detail)
-        for col, width in enumerate((65, 195, 100, 90, 85, 65, 80, 60)):
-            self.table.setColumnWidth(col, width)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate(COLUMN_WIDTHS):
+            header.resizeSection(column, width)
+        self._auto_widths = tuple(COLUMN_WIDTHS[column] for column in FLEX_COLUMNS)
+        self._fit_columns(self.table.viewport().width())
         self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
         self._groups()
         self.change_format()
@@ -377,17 +516,20 @@ class ParameterPage(QWidget):
 
     def _groups(self):
         selected = self.group.currentData()
+        counts = Counter(row.parameter.group for row in self.model.rows)
         self.group.blockSignals(True)
         self.group.clear()
         self.group.addItem("全部分组", "")
-        for group in dict.fromkeys(row.parameter.group for row in self.model.rows):
+        for group in counts:
             self.group.addItem(group, group)
         self.group.setCurrentIndex(max(0, self.group.findData(selected)))
         self.group.blockSignals(False)
         with QSignalBlocker(self.group_list):
             self.group_list.clear()
-            self.group_list.addItems([self.group.itemText(index) for index in range(self.group.count())])
-            self.group_list.setCurrentRow(self.group.currentIndex())
+            for name, count in (("全部分组", len(self.model.rows)), *counts.items()):
+                item = QTreeWidgetItem((name, str(count)))
+                item.setTextAlignment(1, RIGHT)
+                self.group_list.addTopLevelItem(item)
         self.filter()
 
     def connection(self, connected):
@@ -395,6 +537,8 @@ class ParameterPage(QWidget):
         if not connected:
             for row in self.model.rows:
                 row.device = None
+                row.initialized = False
+                row.write_confirmation = None
             if not self.status.text().startswith("完成"):
                 self.status.setText("等待连接 · 双击编辑写入参数，回车提交")
         else:
@@ -414,7 +558,7 @@ class ParameterPage(QWidget):
     def filter(self, *_):
         if self.model is not None:
             with QSignalBlocker(self.group_list):
-                self.group_list.setCurrentRow(self.group.currentIndex())
+                self.group_list.setCurrentItem(self.group_list.topLevelItem(self.group.currentIndex()))
             self.proxy.needle = self.search.text().strip().lower()
             self.proxy.group = self.group.currentData()
             self.proxy.invalidate()
@@ -431,13 +575,18 @@ class ParameterPage(QWidget):
             return
         self.model.busy = True
         self.writing = jobs[0].value is not None
+        self.initialization_result = ""
+        self.failure_count = 0
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
         self.status.setText("准备逐项写入并读回" if self.writing else "准备逐项读取")
         for job in jobs:
             row = self.model.rows[self.model.indices[job.index]]
-            row.error = "等待发送"
+            row.error = ""
             row.device_status = None
+            row.initialized = False
+            row.activity = "等待发送"
+            row.write_confirmation = None
         self._controls()
         self.batch.emit(jobs)
 
@@ -455,11 +604,25 @@ class ParameterPage(QWidget):
         self.restore.setEnabled(ready and row.device is not None and
                                 row.parameter.minimum <= row.device <= row.parameter.maximum)
         if row is None:
-            self.detail.setText("选择参数查看范围和说明")
-            return
-        spec = row.parameter
-        self.detail.setText(f"{spec.name}\n索引 {spec.index} / INT16\n范围 {spec.minimum}–{spec.maximum} {spec.unit}\n"
-                            f"默认 {spec.default}\n{spec.description}\n{row.range_error or row.error}")
+            fields = ("—",) * len(self.detail_fields)
+            values = ("—", "—")
+            note = "选择参数查看详情"
+        else:
+            spec = row.parameter
+            index = self.model.indices[spec.index]
+            fields = (spec.name, spec.description, self.model.data(self.model.index(index, 0)), spec.group,
+                      spec.type.upper(), spec.unit, spec.minimum, spec.maximum, spec.default, "是" if spec.stored else "否")
+            values = []
+            for column in (READ_COLUMN, WRITE_COLUMN):
+                value = self.model.data(self.model.index(index, column))
+                values.append(f"{value} {spec.unit}".rstrip() if value else "—")
+            note = row.range_error or row.error or ("初始化成功" if row.initialized else row.activity)
+        for label, value in zip(self.detail_fields, fields):
+            label.setText(str(value) if value != "" else "—")
+        for label, value in zip(self.detail_values, values):
+            label.setText(value)
+        self.detail_note.setText(note)
+        self.detail_note.setVisible(bool(note))
 
     def restore_value(self):
         row = self._selected()
@@ -467,6 +630,8 @@ class ParameterPage(QWidget):
             row.value, row.edited, row.error = row.device, False, ""
             row.range_error = ""
             row.device_status = None
+            row.activity = ""
+            row.write_confirmation = None
             self.model.notify(row.parameter.index)
 
     def write_modified(self):
@@ -506,7 +671,14 @@ class ParameterPage(QWidget):
         if not jobs:
             self.status.setText("没有待写入的参数值")
             return
-        self._submit(jobs)
+        if not self.model.connected or self.model.busy:
+            return
+        question = f"将向设备逐项写入 {len(jobs)} 个参数，包括未修改项。是否继续？"
+        if any(is_eeprom_initialization(job.index, job.value) for job in jobs):
+            question = f"本次写入包含 EEPROM 初始化指令，会将设备参数恢复为默认值。\n\n{question}"
+        if QMessageBox.question(self, "确认写入全部", question, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self._submit(jobs)
 
     def write_one(self, key):
         row = self.model.rows[self.model.indices[key]]
@@ -525,45 +697,83 @@ class ParameterPage(QWidget):
             self.status.setText("将于当前事务结束后取消，已执行写入不能撤销。")
         elif kind == "pending":
             key, = data
-            self.model.rows[self.model.indices[key]].error = "等待应答"
-            self.model.notify(key)
+            self.model.rows[self.model.indices[key]].activity = "正在写入" if self.writing else "正在读取"
             action = "写入并读回" if self.writing else "读取"
             self.status.setText(f"正在{action}索引 {key}（0x{key:04X}）")
+            self.model.notify(key)
         elif kind == "result":
             key, value, written, done, _, warning = data
             row = self.model.rows[self.model.indices[key]]
             row.device = value
+            row.activity = ""
             within_range = row.parameter.minimum <= value <= row.parameter.maximum
             if not warning:
-                if written or (not row.edited and within_range):
+                if written and is_eeprom_initialization(key, row.value):
+                    row.initialized = True
+                    self.initialization_result = "初始化成功"
+                    # Clear the completed command so a later batch cannot submit it again.
                     row.value = value
                 row.edited = row.edited and row.value != value
             row.error = warning or ("" if within_range else "读取值超出配置范围")
+            if written and not row.error and not row.initialized:
+                model = self.model
+                confirmation = row.write_confirmation = object()
+                QTimer.singleShot(1200, self, lambda: self._clear_write_confirmation(model, key, confirmation))
             self.model.notify(key)
             self.progress.setValue(done)
         elif kind == "failed":
-            key, reason, written, actual, device_status = data
+            key, reason, written, actual, device_status, done = data
             row = self.model.rows[self.model.indices[key]]
             row.error = reason
             row.device_status = device_status
+            if reason == EEPROM_INIT_TIMEOUT:
+                self.initialization_result = reason
+                row.activity = ""
+            else:
+                row.activity = "写入失败" if written else "读取失败"
+            if done > self.progress.value():
+                self.failure_count += 1
             if actual is not None or written:
                 row.device = actual
             if written:
                 row.edited = True
             self.model.notify(key)
+            self.progress.setValue(done)
         elif kind in ("finished", "aborted"):
             done, total, *rest = data
-            if rest:
+            if kind == "aborted":
                 pending, reason, failed = rest
                 for key in pending:
-                    self.model.rows[self.model.indices[key]].error = "未执行"
+                    row = self.model.rows[self.model.indices[key]]
+                    row.error, row.activity = "未执行", ""
                 index = f"索引 {failed}：" if failed is not None else ""
-                self.status.setText(f"完成 {done}/{total} 项，操作停止。{index}{reason}")
+                counts = f"，成功 {done - self.failure_count} 项，失败 {self.failure_count} 项" if self.failure_count else ""
+                self.status.setText(f"完成 {done}/{total} 项{counts}，操作停止。{index}{reason}")
             else:
-                result = "写入并读回一致" if self.writing else "读取"
-                self.status.setText(f"完成 {done}/{total} 项{result}")
+                failures, last_failure = rest
+                if self.initialization_result and total == 1:
+                    status = self.initialization_result
+                elif failures:
+                    index, reason = last_failure
+                    status = (f"已处理 {done}/{total} 项，成功 {done - failures} 项，失败 {failures} 项。"
+                              f"索引 {index}：{reason}")
+                elif self.initialization_result:
+                    status = f"完成 {done}/{total} 项"
+                else:
+                    result = "写入并读回一致" if self.writing else "读取"
+                    status = f"完成 {done}/{total} 项{result}"
+                if self.initialization_result and self.initialization_result not in status:
+                    status = f"{status}。{self.initialization_result}"
+                self.status.setText(status)
             self.model.busy = False
             self._controls()
+
+    def _clear_write_confirmation(self, model, key, confirmation):
+        if self.model is model:
+            row = model.rows[model.indices[key]]
+            if row.write_confirmation is confirmation:
+                row.write_confirmation = None
+                model.notify(key)
 
     def _add_parameters(self, parameters):
         if parameters:

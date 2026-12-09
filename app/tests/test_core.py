@@ -1,6 +1,9 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from motorcan.config import CONFIG_DIR, Signal, check_routing, fixed_protocol, fixed_signals, load_parameters, records
+from motorcan.config import (CONFIG_DIR, Signal, check_routing, fixed_protocol, fixed_signals,
+                             load_parameters, load_signals, records, save_signals, write_json)
 from motorcan.eeprom import EepromQueue, Job
 from motorcan.protocol import EepromCodec, Frame, Reply, WaveDecoder
 from motorcan.samples import SampleStore
@@ -64,6 +67,16 @@ class CoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "冲突"):
             check_routing((Signal.parse(config["signals"][0]),), profile()[2])
 
+    def test_legacy_plot_four_is_normalized_on_load_and_save(self):
+        self.assertEqual({signal.plot for signal in fixed_signals("sim", 32)}, {1, 2, 3})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "signals.json"
+            write_json(path, generated_config(32))
+            signals = load_signals(path)
+            self.assertEqual([signal.plot for signal in signals], [1] * 8 + [2] * 8 + [3] * 16)
+            save_signals(path, signals)
+            self.assertNotIn('"plot": 4', path.read_text(encoding="utf-8"))
+
     def test_signed_int16_and_independent_timestamps(self):
         defs = generated_config(5)
         defs["signals"][4].update(extended=True, can_id=0x701, scale=0.25)
@@ -95,7 +108,7 @@ class CoreTests(unittest.TestCase):
         sent, events = [], []
         clock = [1.0]
         engine = EepromQueue(codec, sent.append, lambda *event: events.append(event), clock=lambda: clock[0])
-        engine.start([Job(32, -32768), Job(16, 0)])
+        engine.start([Job(32, -32768), Job(16, 0), Job(48)])
         engine.poll()
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[-1].data.hex(), "0200200000800000")
@@ -108,8 +121,13 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(sent[-1].data.hex(), "0200100000000000")
         clock[0] += 1
         self.assertFalse(engine.accept(Reply(2, 16, 0, 0, 0)))
-        self.assertEqual([e[0] for e in events], ["pending", "result", "pending", "failed", "aborted"])
-        self.assertEqual(events[-1][-1], 16)
+        self.assertEqual([e[0] for e in events], ["pending", "result", "pending", "failed"])
+        self.assertEqual(events[-1][1], 16)
+        self.assertIn("写入结果未知", events[-1][2])
+        engine.poll()
+        self.assertFalse(engine.accept(Reply(2, 16, 0, 0, 0)))
+        self.assertTrue(engine.accept(Reply(1, 48, 42, 42, 0)))
+        self.assertEqual(events[-1][:4], ("finished", 3, 3, 1))
 
     def test_read_mismatch_continues_to_next_parameter(self):
         codec = EepromCodec(profile("simulator")[2])
@@ -123,20 +141,56 @@ class CoreTests(unittest.TestCase):
         engine.poll()
         self.assertEqual(sent[-1].data, bytes.fromhex("0100100000000000"))
         self.assertTrue(engine.accept(Reply(1, 16, 5, 5, 0)))
-        self.assertEqual(events[-1], ("finished", 2, 2))
+        self.assertEqual(events[-1], ("finished", 2, 2, 0, None))
 
-    def test_readback_mismatch_stops_batch(self):
+    def test_eeprom_initialization_waits_for_completion_and_preserves_normal_writes(self):
+        codec = EepromCodec(profile()[2])
+        sent, events = [], []
+        clock = [0.0]
+        engine = EepromQueue(codec, sent.append, lambda *event: events.append(event), clock=lambda: clock[0])
+        engine.start([Job(0, 13579), Job(0, 42), Job(1, 13579)])
+        engine.poll()
+        self.assertEqual(sent[-1].data.hex(), "020000000b350000")
+        self.assertTrue(engine.accept(Reply(2, 0, 13579, 13579, 0)))
+        self.assertTrue(engine.accept(Reply(2, 0, 0, 12345, 5)))
+        clock[0] = 59.999
+        engine.poll()
+        self.assertEqual(events, [("pending", 0)])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(engine.accept(Reply(2, 0, 12345, 12345, 0)))
+        self.assertEqual(events[-1], ("result", 0, 12345, True, 1, 3, ""))
+        engine.poll()
+        self.assertTrue(engine.accept(Reply(2, 0, 42, 42, 0)))
+        engine.poll()
+        self.assertTrue(engine.accept(Reply(2, 1, 13579, 13579, 0)))
+        self.assertEqual(events[-1], ("finished", 3, 3, 0, None))
+
+    def test_eeprom_initialization_times_out_at_60_seconds(self):
+        codec = EepromCodec(profile()[2])
+        events = []
+        clock = [0.0]
+        engine = EepromQueue(codec, lambda frame: None, lambda *event: events.append(event), clock=lambda: clock[0])
+        engine.start([Job(0, 13579)])
+        engine.poll()
+        clock[0] = 60.0
+        self.assertFalse(engine.accept(Reply(2, 0, 12345, 12345, 0)))
+        self.assertEqual(events[-2], ("failed", 0, "EEP 初始化超时", True, None, None, 1))
+        self.assertEqual(events[-1][:4], ("finished", 1, 1, 1))
+
+    def test_readback_mismatch_continues_batch(self):
         codec = EepromCodec(profile("simulator")[2])
         sent, events = [], []
         engine = EepromQueue(codec, sent.append, lambda *event: events.append(event))
-        engine.start([Job(32, -32768), Job(16)])
+        engine.start([Job(32, -32768), Job(16, 0)])
         engine.poll()
         engine.accept(Reply(2, 32, -32768, 1, 7))
         engine.poll()
-        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(sent), 2)
         self.assertIn("不一致", events[-2][2])
-        self.assertEqual(events[-2][4:], (1, 7))
-        self.assertEqual(events[-1][3], (16,))
+        self.assertEqual(events[-2][4:], (1, 7, 1))
+        self.assertEqual(events[-1], ("pending", 16))
+        self.assertTrue(engine.accept(Reply(2, 16, 0, 0, 0)))
+        self.assertEqual(events[-1][:4], ("finished", 2, 2, 1))
 
     def test_can_monitor_aggregates_latest_frames_beyond_raw_history(self):
         signals, parameters, spec = profile("simulator")
@@ -202,6 +256,21 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(store.time_and_stats()[1]["ch01"], (8, 0, 8))
         store.clear()
         self.assertIsNone(store.time_and_stats()[0])
+
+    def test_cursor_sample_identity_survives_duplicate_timestamps_and_expires_on_wrap(self):
+        store = SampleStore(profile()[0], capacity=3)
+        key = "ch01"
+        store.append([(key, 1.0, 2, 2.0), (key, 1.0, 4, 4.0),
+                      (key, 2.0, 0, float("nan"), 2.0, None, 2, 0, True)])
+        first = store.nearest_sample(key, 1.0, 1.0, 2.0, 2.0)
+        second = store.nearest_sample(key, 1.0, 1.0, 2.0, 4.0)
+        self.assertEqual((first[:2], second[:2]), ((1.0, 2.0), (1.0, 4.0)))
+        self.assertIsNone(store.nearest_sample(key, 2.0, 2.0, 2.0))
+        store.append([(key, 1.0, 2, 2.0)])
+        self.assertEqual(store.samples_retained(key, [first[2], second[2]]), (False, True))
+        self.assertEqual(store.nearest_sample(key, 1.0, 0.0, 3.0, 2.0)[:2], first[:2])
+        store.clear()
+        self.assertEqual(store.samples_retained(key, [second[2]]), (False,))
 
     def test_valid_end_time_ignores_gaps_nonfinite_values_and_overwritten_samples(self):
         store = SampleStore(profile()[0], capacity=3)

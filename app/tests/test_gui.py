@@ -13,22 +13,24 @@ import numpy as np
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QPalette
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRectF, QSettings, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFontMetrics, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QSpinBox
+from PySide6.QtWidgets import QApplication, QDialog, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox
 from openpyxl import Workbook, load_workbook
 
-from motorcan.config import write_json
+from motorcan.config import CONFIG_DIR, load_parameters, write_json
 from motorcan.samples import SampleStore
 from motorcan.parameter_page import READ_COLUMN, STATUS_COLUMN, WRITE_COLUMN
 from motorcan.parameter_excel import HEADERS, SHEET
 from motorcan.monitor import TransmitDialog, TransmitMessage
 from motorcan.motor_control import MotorOptionsDialog
-from motorcan.protocol import Frame
+from motorcan.protocol import Frame, Reply
 from motorcan.waveform import WavePage
-from motorcan.theme import FramedCheckBox, STYLESHEET
+from motorcan.theme import FramedCheckBox, STYLESHEET, UI_THEMES
 from motorcan.window import MainWindow
+from can_flash import FlashProgress
 from test_can_flash import hex_record
 
 APPLICATION = QApplication([])
@@ -236,14 +238,38 @@ class DesktopTests(unittest.TestCase):
             self.wait(lambda: motor.pending is None)
             self.assertEqual(bus.send.call_args.args[0].data[0], 147)
 
-            motor.speed.lineEdit().clear()
             motor.reverse.setChecked(True)
-            self.assertFalse(motor.speed.hasAcceptableInput())
             motor.stop_button.click()
             self.wait(lambda: motor.pending is None)
-            self.assertEqual(bytes(bus.send.call_args.args[0].data), bytes(8))
-            self.assertEqual((request.currentData(), motor.speed.value()), (0, 0))
-            self.assertFalse(motor.clear_fault.isChecked())
+            self.assertEqual(bytes(bus.send.call_args.args[0].data), bytes.fromhex("00 00 00 01 04 01 00 00"))
+            self.assertEqual((request.currentData(), motor.speed.value()), (147, 1000))
+            self.assertEqual((motor.choices["angle_source"].currentData(), motor.choices["sensor"].currentData()), (4, 1))
+            self.assertTrue(motor.reverse.isChecked())
+            QTest.qWait(60)
+            self.assertEqual(bus.send.call_count, 3)
+            motor.send_button.click()
+            self.wait(lambda: motor.pending is None)
+            self.assertEqual(bytes(bus.send.call_args.args[0].data), bytes.fromhex("93 E8 03 01 04 01 00 00"))
+
+            editor = motor.speed.lineEdit()
+            editor.setFocus()
+            editor.clear()
+            self.assertFalse(motor.speed.hasAcceptableInput())
+            QTest.mouseClick(motor.stop_button, Qt.MouseButton.LeftButton)
+            self.wait(lambda: motor.pending is None)
+            self.assertEqual(bus.send.call_count, 5)
+            self.assertEqual(bytes(bus.send.call_args.args[0].data), bytes.fromhex("00 00 00 01 04 01 00 00"))
+            self.assertEqual(request.currentData(), 147)
+            self.assertFalse(motor.speed.hasAcceptableInput())
+
+            request.setCurrentIndex(request.findData(0))
+            motor.speed.setValue(1000)
+            motor.clear_fault.setChecked(True)
+            motor.stop_button.click()
+            self.wait(lambda: motor.pending is None)
+            self.assertEqual(bus.send.call_count, 6)
+            self.assertTrue(motor.clear_fault.isChecked())
+            self.assertEqual((motor.speed.value(), bus.send.call_args.args[0].data[7]), (1000, 0))
 
             for _ in range(2):
                 motor.clear_fault.setChecked(True)
@@ -251,14 +277,15 @@ class DesktopTests(unittest.TestCase):
                 self.wait(lambda: motor.pending is None)
                 self.assertFalse(motor.clear_fault.isChecked())
             sent = [call.args[0] for call in bus.send.call_args_list]
-            self.assertEqual([message.data[7] for message in sent], [0, 0, 0, 1, 0, 1, 0])
-            self.assertTrue(all(message.data[0] == 0 and message.data[6] == 0 for message in sent[2:]))
+            self.assertEqual([message.data[7] for message in sent], [0, 0, 0, 0, 0, 0, 1, 0, 1, 0])
+            self.assertTrue(all(sent[index].data[0] == 0 for index in (2, 4, 5, 6, 7, 8, 9)))
+            self.assertTrue(all(message.data[6] == 0 for message in sent))
             self.assertTrue(all(message.arbitration_id == 0x200 and message.dlc == 8
                                 and not message.is_extended_id and not message.is_remote_frame for message in sent))
             QTest.qWait(60)
-            self.assertEqual(window.session.tx, 7)
+            self.assertEqual(window.session.tx, 10)
             self.assertEqual([frame.data[7] for frame in window.session.recent_frames() if frame.direction == "TX"],
-                             [0, 0, 0, 1, 0, 1, 0])
+                             [0, 0, 0, 0, 0, 0, 1, 0, 1, 0])
 
             bus.send.side_effect = OSError("测试发送错误")
             motor.stop_button.click()
@@ -327,16 +354,16 @@ class DesktopTests(unittest.TestCase):
     def test_v2_linked_layout_and_restart(self):
         self.connect()
         wave = self.window.wave
-        wave.plot_choices["ch08"].setCurrentIndex(3)
+        wave.plot_choices["ch08"].setCurrentIndex(2)
         wave.link_x.setChecked(True)
         self.wait(lambda: wave.curves["ch08"].xData is not None)
-        self.assertEqual(wave.open_groups, {1, 4})
-        wave.plots[4].setXRange(0.1, 0.5, padding=0)
-        wave._manual_range(4, [True, False])
+        self.assertEqual(wave.open_groups, {1, 3})
+        wave.plots[3].setXRange(0.1, 0.5, padding=0)
+        wave._manual_range(3, [True, False])
         for plot in wave.plots.values():
             self.assertTrue(np.allclose(plot.viewRange()[0], (0.1, 0.5)))
         before_y = wave.plots[1].viewRange()[1]
-        wave.plots[4].setYRange(-20, 80, padding=0)
+        wave.plots[3].setYRange(-20, 80, padding=0)
         self.assertEqual(wave.plots[1].viewRange()[1], before_y)
         wave.group_filter.setCurrentIndex(3)
         self.assertTrue(wave.items["ch01"].isHidden())
@@ -345,9 +372,13 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.timer.interval(), 17)
         self.disconnect()
         self.window.close()
+        self.window.settings.setValue("sim/last_layout", '{"linked":true,"signals":{"ch08":[4,true]}}')
         restored = MainWindow(self.window.settings)
         self.assertTrue(restored.wave.link_x.isChecked())
-        self.assertEqual(restored.wave.signal_by_id["ch08"].plot, 4)
+        self.assertEqual(restored.wave.signal_by_id["ch08"].plot, 3)
+        self.assertNotIn(4, restored.wave.plots)
+        restored.wave.save_workspace()
+        self.assertIn('"ch08": [3, true]', self.window.settings.value("sim/last_layout"))
         self.assertEqual(restored.timer.interval(), 17)
         restored.close()
 
@@ -357,7 +388,9 @@ class DesktopTests(unittest.TestCase):
         wave, monitor = window.wave, window.monitor
         wave.record.click()
         monitor.trace_record.click()
-        self.wait(lambda: session.rx >= 80)
+        self.wait(lambda: {"wave", "trace"} <= session.recorders.keys())
+        recording_start = session.rx
+        self.wait(lambda: session.rx >= recording_start + 80)
         wave.capture.click()
         self.wait(lambda: not wave.capturing)
         end = session.samples.end_time()
@@ -389,17 +422,33 @@ class DesktopTests(unittest.TestCase):
                                       hex_record(0, 0, bytes.fromhex("49000800")),
                                       hex_record(0, 0x10, bytes.fromhex("1F56")),
                                       hex_record(1, 0))), encoding="ascii")
+        flash = self.window.flash
+        self.window.tabs.setCurrentWidget(flash)
+        requested = []
+        flash.flash_requested.connect(requested.append)
         with patch("motorcan.session.PcanTransport") as hardware:
             self.connect()
             self.window.submit_raw("raw_cycle", (91, Frame(0, 0x7E0, False, 0, b"", "TX"), 5))
             self.wait(lambda: 91 in self.window.session.transmit_snapshot()[1])
-            self.assertTrue(self.window.flash.select_file(file))
-            self.window.start_flash(file)
-            self.wait(lambda: not self.window.flash.busy)
+            with patch("motorcan.flash_page.QFileDialog.getOpenFileName", return_value=(str(file), "")) as browse:
+                flash.browse_button.click()
+            browse.assert_called_once()
+            self.assertEqual(flash.path.text(), file.name)
+            self.assertEqual(flash.path.toolTip(), str(file))
+            flash.flash_button.click()
+            self.assertTrue(flash.busy)
+            self.assertFalse(flash.browse_button.isEnabled() or flash.flash_button.isEnabled())
+            flash.flash_button.click()
+            self.wait(lambda: not flash.busy)
             hardware.assert_not_called()
+        self.assertEqual(requested, [str(file)])
+        self.assertTrue(flash.browse_button.isEnabled() and flash.flash_button.isEnabled())
         self.assertIn("模拟烧录完成", self.window.flash.status.text())
         self.assertIn("CRC32", self.window.flash.log.toPlainText())
-        self.assertEqual(len(list((self.directory / "logs").glob("flash-*.log"))), 1)
+        self.assertEqual(list(self.directory.rglob("flash-*.log")), [])
+        self.assertIn("模拟重启已确认", self.window.flash.application.text())
+        self.assertEqual(self.window.flash.progress.property("phase"), "success")
+        self.assertEqual(self.window.flash.percent.text(), "100%")
         self.assertFalse(self.window.session.transmit_snapshot()[1])
         bad = self.directory / "bad.hex"
         bad.write_text("invalid", encoding="ascii")
@@ -407,6 +456,76 @@ class DesktopTests(unittest.TestCase):
         self.wait(lambda: not self.window.flash.busy)
         self.assertIn("起始符", self.window.flash.status.text())
         self.assertTrue(self.window.connect_button.isEnabled())
+
+    def test_flash_transfer_at_100_percent_stays_running_and_failure_keeps_progress(self):
+        flash = self.window.flash
+        self.window.tabs.setCurrentWidget(flash)
+        flash.begin()
+        flash.progress_update(FlashProgress("传输中", stage=4, sent=32, total=32, log=False))
+        flash.progress_update(FlashProgress("正在校验 Flash CRC32 并提交镜像。", stage=5))
+        self.assertEqual(flash.progress.value(), 100)
+        self.assertEqual(flash.progress.property("phase"), "running")
+        self.assertEqual(flash.steps[5][2].text(), "正在执行")
+        self.assertFalse(flash.summary.isVisible())
+        self.assertFalse(flash.browse_button.isEnabled() or flash.flash_button.isEnabled())
+        for _ in range(60):
+            flash._append_log("测试日志", "warning")
+        APPLICATION.processEvents()
+        scrollbar = flash.log.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), 0)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        scrollbar.setValue(0)
+        flash._append_log("继续检查 CRC32", "success")
+        self.assertEqual(scrollbar.value(), 0)
+        flash.copy_log.click()
+        self.assertEqual(APPLICATION.clipboard().text(), flash.log.toPlainText())
+        flash.clear_log.click()
+        self.assertEqual(flash.log.toPlainText(), "")
+        self.assertTrue(flash.busy)
+        flash.finish(False, "FINISH 校验失败")
+        self.assertEqual(flash.progress.value(), 100)
+        self.assertEqual(flash.progress.property("phase"), "failed")
+        self.assertEqual(flash.steps[5][0].text(), "×")
+        self.assertIn("FINISH 校验失败", flash.steps[5][2].text())
+        self.assertIn("烧录耗时", flash.log.toPlainText())
+
+    def test_flash_file_drop_and_small_window_keep_steps_and_configuration_accessible(self):
+        window = self.window
+        flash = window.flash
+        window.tabs.setCurrentWidget(flash)
+        window.resize(900, 560)
+        APPLICATION.processEvents()
+        self.assertEqual(flash.splitter.sizes()[1], 280)
+        self.assertLessEqual(flash.minimumSizeHint().height(), flash.height())
+        sidebar = flash.splitter.widget(1).widget()
+        self.assertEqual(flash.browse_button.parentWidget().title(), "操作按钮")
+        self.assertTrue(sidebar.isAncestorOf(flash.browse_button) and sidebar.isAncestorOf(flash.flash_button))
+        self.assertEqual(flash.browse_button.width(), flash.flash_button.width())
+        self.assertEqual(flash.browse_button.height(), flash.flash_button.height())
+        self.assertLess(flash.flash_button.mapTo(sidebar, QPoint()).y(), flash.steps[0][1].mapTo(sidebar, QPoint()).y())
+        file = self.directory / "drop.hex"
+        payload = hex_record(1, 0)
+        file.write_text(payload, encoding="ascii")
+        urls = QMimeData()
+        urls.setUrls([QUrl.fromLocalFile(str(file))])
+        drag = QDragEnterEvent(QPoint(25, 25), Qt.DropAction.CopyAction, urls, Qt.MouseButton.LeftButton,
+                               Qt.KeyboardModifier.NoModifier)
+        flash.dragEnterEvent(drag)
+        self.assertTrue(drag.isAccepted())
+        drop = QDropEvent(QPointF(25, 25), Qt.DropAction.CopyAction, urls, Qt.MouseButton.LeftButton,
+                          Qt.KeyboardModifier.NoModifier)
+        flash.dropEvent(drop)
+        self.assertTrue(drop.isAccepted())
+        self.assertEqual(flash.selected_path, file)
+        self.assertIn(f"{len(payload)} 字节", flash.file_info.text())
+        flash.begin(preflight=True)
+        window.controls()
+        self.assertFalse(flash.browse_button.isEnabled() or flash.flash_button.isEnabled() or window.mode_box.isEnabled())
+        flash.dragEnterEvent(drag)
+        self.assertFalse(drag.isAccepted())
+        flash.dismiss_preflight()
+        window.controls()
+        self.assertTrue(flash.browse_button.isEnabled() and window.mode_box.isEnabled())
 
     def test_peak_preserving_display_reduction(self):
         x = np.linspace(0, 10, num=10000, endpoint=False)
@@ -427,7 +546,7 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(wave.plots[1].titleLabel.isVisible())
         self.assertEqual(wave.tree.columnCount(), 4)
         self.assertEqual(wave.tree.headerItem().text(2), "绘图区")
-        self.assertTrue(all(choice.count() == 4 and choice.currentData() == 1
+        self.assertTrue(all(choice.count() == 3 and choice.currentData() == 1
                             for choice in wave.plot_choices.values()))
         height = wave.plots[1].vb.height()
         start_count = len(wave.store.snapshot(keys=["ch05"])["ch05"])
@@ -520,7 +639,7 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(wave.cursor_lines[1][0].isVisible())
         self.assertEqual(wave.cursor.text(), "")
         wave.cursor_button.click()
-        self.assertEqual(wave.cursor.text(), wave.cursor_hint)
+        self.assertEqual(wave.cursor.text(), "")
 
     def test_pan_reaches_edge_and_resumes_with_zoomed_width(self):
         wave = self.window.wave
@@ -743,7 +862,6 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.monitor.table.palette().color(QPalette.ColorRole.Base).name(), "#fcfdfe")
         self.assertEqual(model.data(staged, Qt.ItemDataRole.BackgroundRole).name(), "#fff0d4")
         self.assertEqual(wave.chart.backgroundBrush().color().name(), "#f5f8fc")
-        self.assertEqual(wave.analysis.spectrum_chart.backgroundBrush().color().name(), "#f5f8fc")
         self.assertEqual(self.window.settings.value("appearance/theme"), "light")
         restored = MainWindow(self.window.settings)
         self.assertEqual(restored.theme_box.currentData(), "light")
@@ -773,10 +891,13 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(right.y(), center.y())
                 self.assertEqual(wave.chart.size(), center.size())
                 self.assertEqual(len({control.height() for row in rows for control in row}), 1)
+                toolbar = wave.tree.parentWidget()
+                self.assertTrue(left.isAncestorOf(wave.measurement_panel))
+                self.assertGreater(wave.measurement_panel.mapTo(left, QPoint()).y(), wave.tree.mapTo(left, QPoint()).y())
                 previous_y = -1
                 for row in rows:
-                    self.assertTrue(all(control.parentWidget() is left for control in row))
-                    self.assertTrue(all(left.rect().contains(control.geometry()) for control in row))
+                    self.assertTrue(all(control.parentWidget() is toolbar for control in row))
+                    self.assertTrue(all(toolbar.rect().contains(control.geometry()) for control in row))
                     positions = [control.geometry().center() for control in row]
                     self.assertEqual([point.x() for point in positions], sorted(point.x() for point in positions))
                     self.assertEqual(len({point.y() for point in positions}), 1)
@@ -977,9 +1098,9 @@ class DesktopTests(unittest.TestCase):
         self.assertGreater(plot.viewRange()[1][1], 40)
         self.assertTrue(wave.capturing and wave.following[1])
 
-    def test_double_click_wave_measurement_and_toggle(self):
+    def test_wave_measurement_selection_drag_visibility_and_clear(self):
         wave = self.window.wave
-        store = SampleStore(self.window.signals)
+        store = SampleStore(self.window.signals, capacity=128)
         wave.apply(self.window.signals, store)
         wave.plot_choices["ch05"].setCurrentIndex(1)
         wave.window.setCurrentIndex(0)
@@ -988,40 +1109,79 @@ class DesktopTests(unittest.TestCase):
         t = np.arange(101) / 100
         values = 80 - 100 * t
         store.append([("ch01", wave.origin + at, int(value), value) for at, value in zip(t, values)])
+        store.append([("ch02", wave.origin + at, 90, 90) for at in t])
         self.wait(lambda: wave.curves["ch01"].xData is not None)
         plot = wave.plots[1]
         plot.setYRange(-40, 110, padding=0)
         measurement = wave.measurements[1]
+        panel = wave.measurement_panel
+
+        def screen(at, value):
+            return wave.chart.mapFromScene(plot.vb.mapViewToScene(QPointF(at, value)))
 
         def double_click(at, value):
-            screen = wave.chart.mapFromScene(plot.vb.mapViewToScene(QPointF(at, value)))
-            QTest.mouseDClick(wave.chart.viewport(), Qt.MouseButton.LeftButton, pos=screen)
-            QTest.mouseRelease(wave.chart.viewport(), Qt.MouseButton.LeftButton, pos=screen)
+            position = screen(at, value)
+            QTest.mouseDClick(wave.chart.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            QTest.mouseRelease(wave.chart.viewport(), Qt.MouseButton.LeftButton, pos=position)
 
         double_click(0.25, 55)
-        self.assertEqual(len(measurement.points), 1)
-        self.assertTrue(measurement.dots.isVisible())
+        self.assertEqual(len(wave.measurement_points), 1)
+        self.assertTrue(measurement.dots[0].isVisible())
         self.assertFalse(wave.following[1])
         self.assertTrue(wave.following[2])
+        double_click(0.4, 90)
+        self.assertEqual(len(wave.measurement_points), 1)
         double_click(0.75, 5)
-        self.assertEqual(len(measurement.points), 2)
-        self.assertIn("Δt +0.5 s", measurement.label.toPlainText())
-        self.assertIn("ΔY -50", measurement.label.toPlainText())
+        self.assertEqual(len(wave.measurement_points), 2)
+        self.assertEqual([label.text() for label in panel.differences], ["+0.5000 s", "-50"])
+        self.assertEqual(panel.signal_name.text(), "CH1")
         self.assertTrue(measurement.rule.isVisible())
+        self.assertTrue(all(item not in plot.vb.addedItems for item in measurement.items))
+
+        viewport = wave.chart.viewport()
+        before = plot.viewRange()
+        start, end = screen(0.75, 5), screen(0.12, 68)
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, (start + end) / 2, delay=20)
+        QTest.qWait(50)
+        QTest.mouseMove(viewport, end, delay=20)
+        self.wait(lambda: wave.measurement_points[1].time < wave.measurement_points[0].time)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
+        self.assertEqual(plot.viewRange(), before)
+        self.assertTrue(panel.differences[0].text().startswith("-"))
+        self.assertTrue(panel.differences[1].text().startswith("+"))
+
+        selected = tuple(wave.measurement_points)
+        wave.analysis.select("ch02")
+        wave.cursor_button.click()
+        self.assertEqual(tuple(wave.measurement_points), selected)
+        plot.setXRange(0.22, 0.4, padding=0)
+        self.assertTrue(measurement.dots[0].isVisible())
+        self.assertFalse(measurement.dots[1].isVisible())
+        self.assertTrue(panel.differences[0].text().startswith("-"))
+        plot.setXRange(0, 1, padding=0)
+        self.assertTrue(measurement.dots[1].isVisible())
         wave.deselect_all.click()
-        self.assertFalse(measurement.dots.isVisible())
+        self.assertFalse(any(dot.isVisible() for dot in measurement.dots))
         wave.select_all.click()
-        self.assertTrue(measurement.dots.isVisible())
-        double_click(0.75, 5)
-        self.assertEqual(len(measurement.points), 1)
+        self.assertTrue(all(dot.isVisible() for dot in measurement.dots))
+        double_click(0.6, 20)
+        self.assertEqual(len(wave.measurement_points), 1)
+        self.assertAlmostEqual(wave.measurement_points[0].time - wave.origin, 0.6, places=2)
+        before = plot.viewRange()
+        panel.clear.click()
+        self.assertFalse(wave.measurement_points)
+        self.assertEqual(plot.viewRange(), before)
+        self.assertTrue(wave.capturing)
+        self.assertEqual(len(store.snapshot(keys=["ch01"])["ch01"]), 101)
+
         double_click(0.25, 55)
-        self.assertFalse(measurement.points)
-        self.assertFalse(measurement.dots.isVisible())
-        double_click(0.5, 90)
-        self.assertFalse(measurement.points)
-        double_click(0.25, 55)
+        store.append([("ch01", wave.origin + at + 2, 10, 10) for at in t])
+        self.wait(lambda: panel.table.item(0, 1).text() == "已失效")
+        self.assertFalse(measurement.dots[0].isVisible())
+        self.assertEqual(panel.differences[0].text(), "—")
         wave.clear.click()
-        self.assertFalse(measurement.points)
+        self.assertFalse(wave.measurement_points)
 
     def test_analysis_selection_toggle_fft_and_clear(self):
         wave = self.window.wave
@@ -1040,49 +1200,144 @@ class DesktopTests(unittest.TestCase):
         fft.assert_not_called()
         panel = wave.analysis
         self.assertEqual(panel.channel.currentData(), "ch01")
-        self.assertFalse(panel.results.isVisible())
+        self.assertFalse(panel.harmonic_table.isVisible())
         self.assertAlmostEqual(panel.result.frequency, 40, delta=0.01)
-        self.assertAlmostEqual(panel.result.mean, 100)
+        self.assertAlmostEqual(panel.result.cycle_rms, panel.result.rms, delta=0.2)
+        order = ("frequency", "period", "maximum", "minimum", "rms", "cycle_rms")
+        self.assertEqual(tuple(panel.values), order)
+        for column in (order[::2], order[1::2]):
+            fields = [panel.values[key] for key in column]
+            self.assertEqual(len({field.geometry().left() for field in fields}), 1)
+            self.assertTrue(all(field.alignment() & Qt.AlignmentFlag.AlignLeft for field in fields))
+        starts = [field.mapToGlobal(QPoint()).x() for field in panel.values.values()]
+        for field, text in zip(panel.values.values(), ("—", "-1.234e+99 s", "1", "-25000", "17659", "17678")):
+            field.setText(text)
+        APPLICATION.processEvents()
+        self.assertEqual(starts, [field.mapToGlobal(QPoint()).x() for field in panel.values.values()])
         panel.fft.click()
-        self.assertTrue(panel.results.isVisible())
+        self.assertTrue(panel.harmonic_table.isVisible())
+        fft_layout = panel.fft_panel.layout()
+        self.assertIs(fft_layout.itemAt(fft_layout.count() - 1).widget(), panel.harmonic_table)
         self.assertIsNone(panel.spectrum)
-        panel.calculate.click()
-        self.assertIn("请输入起始和结束时间", panel.spectrum_info.text())
-        start_x = start - wave.origin
-        panel.fft_start.setText(str(start_x - 0.001))
-        panel.fft_stop.setText(str(start_x + 5.001))
-        panel.calculate.click()
-        self.wait(lambda: panel.spectrum is not None)
-        self.assertGreater(len(panel.spectrum_line.xData), 100)
+        self.assertFalse(panel.view_spectrum.isEnabled())
+        with patch("motorcan.analysis.np.fft.rfft", wraps=np.fft.rfft) as fft:
+            panel.calculate.click()
+            self.wait(lambda: panel.spectrum is not None)
+        fft.assert_called_once()
+        popup = panel.spectrum_window
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(popup.windowModality(), Qt.WindowModality.NonModal)
+        self.assertEqual(popup.windowTitle(), "FFT 频谱分析 — CH1")
+        self.assertIs(popup.spectrum, panel.spectrum)
+        np.testing.assert_array_equal(popup.line.xData, panel.spectrum.frequency)
         self.assertGreaterEqual(panel.harmonic_table.rowCount(), 2)
         self.assertAlmostEqual(panel.spectrum.thd, 10, delta=0.2)
+        initial = panel.spectrum
+        bins = [np.argmin(np.abs(initial.frequency - item.frequency)) for item in initial.harmonics]
+        markers_x, markers_y = popup.markers.getData()
+        self.assertNotEqual(initial.harmonics[0].frequency, markers_x[0])
+        np.testing.assert_array_equal(markers_x, initial.frequency[bins])
+        np.testing.assert_array_equal(markers_y, initial.amplitude[bins])
+        full_range = popup.chart.viewRange()
+        plot_range = wave.plots[1].viewRange()
+        self.assertEqual(full_range[0], [0, initial.frequency[-1]])
+        view = popup.chart.getViewBox()
+        rect = view.sceneBoundingRect()
+        start_pos = popup.chart.mapFromScene(QPointF(rect.left() + 0.2 * rect.width(),
+                                                     rect.top() + 0.2 * rect.height()))
+        end_pos = popup.chart.mapFromScene(rect.center())
+        with patch("motorcan.analysis.np.fft.rfft") as fft:
+            popup.zoom.click()
+            self.assertEqual(view.state["mouseMode"], pg.ViewBox.RectMode)
+            QTest.mousePress(popup.chart.viewport(), Qt.MouseButton.LeftButton, pos=start_pos)
+            QTest.mouseMove(popup.chart.viewport(), end_pos, delay=20)
+            QTest.mouseRelease(popup.chart.viewport(), Qt.MouseButton.LeftButton, pos=end_pos)
+            zoomed = popup.chart.viewRange()
+            for zoom_axis, full_axis in zip(zoomed, full_range):
+                self.assertLess(zoom_axis[1] - zoom_axis[0], full_axis[1] - full_axis[0])
+            popup.restore.click()
+            self.assertEqual(view.state["mouseMode"], pg.ViewBox.PanMode)
+            pan_end = popup.chart.mapFromScene(QPointF(rect.left() + 0.8 * rect.width(),
+                                                       rect.top() + 0.2 * rect.height()))
+            QTest.mouseMove(popup.chart.viewport(), end_pos, delay=30)
+            QTest.mousePress(popup.chart.viewport(), Qt.MouseButton.LeftButton, pos=end_pos)
+            QTest.mouseMove(popup.chart.viewport(), (end_pos + pan_end) / 2, delay=30)
+            QTest.mouseMove(popup.chart.viewport(), pan_end, delay=30)
+            QTest.mouseRelease(popup.chart.viewport(), Qt.MouseButton.LeftButton, pos=pan_end)
+            self.assertTrue(all(axis[0] < 0 < axis[1] for axis in popup.chart.viewRange()))
+            for side in ("bottom", "left"):
+                axis = popup.chart.getAxis(side)
+                self.assertEqual(axis.tickStrings([-10, -0.01, -0.0, 10], 1, 10), ["", "", "0", "10"])
+            popup.chart.setRange(xRange=(35, 45), yRange=(-10, 350), padding=0)
+            x_display, y_display = popup.line.getData()
+            index = np.flatnonzero(x_display == markers_x[0])[0]
+            self.assertEqual(y_display[index], markers_y[0])
+            np.testing.assert_array_equal(popup.markers.getData(), (markers_x, markers_y))
+            popup.zoom.click()
+            popup.restore.click()
+            self.assertEqual(popup.chart.viewRange(), full_range)
+            self.assertFalse(popup.zoom.isChecked())
+            self.assertEqual(wave.plots[1].viewRange(), plot_range)
+            popup.close()
+            self.assertFalse(popup.isVisible())
+            panel.view_spectrum.click()
+            self.assertTrue(popup.isVisible())
+            self.assertIs(panel.spectrum_window, popup)
+            self.assertIs(popup.spectrum, initial)
+        fft.assert_not_called()
+        x0, x1 = initial.frequency[163:165]
+        y0, y1 = initial.amplitude[163:165]
+        with patch("motorcan.spectrum_window.QToolTip.showText") as tooltip:
+            popup._show_sample(view.mapViewToScene(QPointF(0.75 * x0 + 0.25 * x1, 0.75 * y0 + 0.25 * y1)))
+        self.assertIn(f"FFT 频点 {x0:.7g} Hz\n峰值 {y0:.7g}", tooltip.call_args.args[1])
+        self.assertTrue(popup.hover_marker.isVisible())
+        np.testing.assert_array_equal(popup.hover_marker.getData(), ([x0], [y0]))
+        popup.chart.setXRange(-40, 60, padding=0)
+        self.assertFalse(popup.hover_marker.isVisible())
         panel.points.setCurrentIndex(panel.points.findData(512))
         panel.window.setCurrentIndex(panel.window.findData("blackman"))
-        self.assertIsNone(panel.spectrum)
+        self.assertIs(panel.spectrum, initial)
+        self.assertTrue(panel.fft_history.isVisible())
+        self.assertIn("历史结果，请重新计算。", popup.detail.text())
+        popup.zoom.click()
         panel.calculate.click()
-        self.wait(lambda: panel.spectrum is not None)
+        self.wait(lambda: panel.spectrum is not initial)
         self.assertEqual(panel.spectrum.points, 512)
+        self.assertIs(panel.spectrum_window, popup)
+        self.assertIs(popup.spectrum, panel.spectrum)
+        self.assertFalse(popup.zoom.isChecked())
+        self.assertIn("频点间隔", popup.detail.text())
+        self.assertIn("分辨能力", popup.detail.text())
+        self.assertIn("固定点数限制", popup.detail.text())
         store.append([("ch01", start + 5, 900, 900)])
         wave._refresh_analysis()
         self.assertEqual(panel.result.samples, len(t) + 1)
+        self.assertTrue(panel.fft_history.isVisible())
+        previous = panel.spectrum
         panel.calculate.click()
-        self.wait(lambda: panel.spectrum is not None)
+        self.wait(lambda: panel.spectrum is not previous)
         self.assertGreater(panel.spectrum.end_offset, 0)
-        self.assertIn("实际用点", panel.spectrum_info.text())
+        self.assertIn("实际分析", popup.detail.text())
         panel.select("ch02")
         self.assertIs(wave.tree.currentItem(), wave.items["ch02"])
         self.assertEqual(panel.result.rms, 500)
         panel.fft.click()
-        self.assertFalse(panel.results.isVisible())
-        self.assertIsNone(panel.spectrum)
+        self.assertFalse(panel.harmonic_table.isVisible())
+        self.assertIsNotNone(panel.spectrum)
         self.assertEqual(panel.result.rms, 500)
         wave.clear.click()
+        self.assertIsNone(panel.spectrum)
         self.assertIsNone(panel.result.rms)
+        self.assertIsNone(popup.spectrum)
+        self.assertFalse(popup.isVisible())
+        self.assertFalse(panel.view_spectrum.isEnabled())
+        self.assertEqual(panel.harmonic_table.rowCount(), 0)
 
-    def test_fft_uses_entered_bounds_independent_of_view(self):
+    def test_analysis_and_fft_use_selected_plot_x_range_while_stopped(self):
         wave = self.window.wave
         store = SampleStore(self.window.signals)
         wave.apply(self.window.signals, store)
+        wave.link_x.setChecked(False)
         wave.plot_choices["ch05"].setCurrentIndex(1)
         t = np.arange(4000) / 1000
         values = 300 * np.sin(2 * np.pi * np.where(t < 2, 20, 50) * t)
@@ -1095,36 +1350,50 @@ class DesktopTests(unittest.TestCase):
             wave.refresh()
         fft.assert_not_called()
         self.assertEqual(wave.following, {1: False, 2: False})
-        wave.plots[2].setXRange(2.1, 3.9, padding=0)
+        wave.plots[2].setXRange(0.1, 1.9, padding=0)
+        self.wait(lambda: panel.result.samples == 1801)
+        self.assertAlmostEqual(panel.result.frequency, 20, delta=0.02)
+        original = panel.result
         wave.plots[2].setYRange(-5, 5, padding=0)
-        panel.fft_start.setText("0.1")
-        panel.fft_stop.setText("1.9")
+        self.assertFalse(wave.analysis_timer.isActive())
+        self.assertIs(panel.result, original)
         panel.calculate.click()
         self.wait(lambda: panel.spectrum is not None)
         first = panel.spectrum
         self.assertEqual(first.samples, 1801)
         self.assertAlmostEqual(first.harmonics[0].frequency, 20, delta=0.02)
-        self.assertIn("输入区间 0.100000～1.900000", panel.spectrum_info.text())
-        wave.plots[2].setXRange(0.1, 0.5, padding=0)
-        wave.refresh()
+        popup = panel.spectrum_window
+        self.assertIn("实际分析 0.100000 ～ 1.900000", popup.detail.text())
+        wave.plots[1].setXRange(0.1, 0.5, padding=0)
+        self.assertFalse(panel.fft_history.isVisible())
+        wave.plots[2].setXRange(2.1, 3.9, padding=0)
+        self.wait(lambda: panel.result.frequency is not None and abs(panel.result.frequency - 50) < 0.02)
         self.assertIs(panel.spectrum, first)
-        panel.fft_start.setText("2.1")
-        panel.fft_stop.setText("3.9")
-        wave.plot_choices["ch05"].setCurrentIndex(0)
+        self.assertTrue(panel.fft_history.isVisible())
         panel.calculate.click()
-        self.wait(lambda: panel.spectrum is not None)
+        self.wait(lambda: panel.spectrum is not first)
         self.assertAlmostEqual(panel.spectrum.harmonics[0].frequency, 50, delta=0.02)
         self.assertEqual(panel.spectrum.samples, 1801)
-        panel.fft_start.setText("3.5")
-        panel.fft_stop.setText("3.4")
+        last_valid = panel.spectrum
+        wave.plots[2].setXRange(2.0015, 2.0075, padding=0)
+        self.wait(lambda: panel.result.samples == 6)
+        self.assertIsNone(panel.result.cycle_rms)
         panel.calculate.click()
-        self.assertIn("起始小于结束", panel.spectrum_info.text())
-        panel.fft_start.setText("2.0015")
-        panel.fft_stop.setText("2.0075")
+        self.wait(lambda: "至少 32" in popup.detail.text())
+        self.assertIs(panel.spectrum, last_valid)
+        self.assertIs(panel.spectrum_window.spectrum, last_valid)
+        self.assertIn("FFT 失败", popup.detail.text())
+        self.assertIn("历史结果，请重新计算。", popup.detail.text())
+        popup.resize(620, 380)
+        APPLICATION.processEvents()
+        self.assertGreaterEqual(popup.detail.height(), popup.detail.heightForWidth(popup.detail.width()))
+
+        wave.clear.click()
         panel.calculate.click()
-        self.wait(lambda: "至少 32" in panel.spectrum_info.text())
-        self.assertIsNone(panel.spectrum)
-        self.assertIn("至少 32", panel.spectrum_info.text())
+        self.assertTrue(popup.isVisible())
+        self.assertIn("无采样数据", popup.detail.text())
+        self.assertFalse(panel.fft_history.isVisible())
+        self.assertFalse(panel.view_spectrum.isEnabled())
 
     def test_damaged_workspace_loads_last_valid_layout(self):
         self.window.settings.setValue("sim/last_layout", '{"layout":0,"linked":true,"signals":null}')
@@ -1150,7 +1419,9 @@ class DesktopTests(unittest.TestCase):
         staged = ui.model.index(0, WRITE_COLUMN)
         ui.model.setData(staged, "500")
         with patch("motorcan.parameter_page.QFileDialog.getSaveFileName", return_value=(str(workbook_path), "")):
-            ui.export_excel()
+            ui.file_buttons[2].click()
+        backup = self.directory / "原始.xlsx"
+        backup.write_bytes(workbook_path.read_bytes())
         workbook = load_workbook(workbook_path)
         sheet = workbook[SHEET]
         self.assertEqual(tuple(cell.value for cell in sheet[1]), HEADERS)
@@ -1168,8 +1439,19 @@ class DesktopTests(unittest.TestCase):
         workbook.close()
         ui.model.setData(staged, "7")
         tx = self.window.session.tx
+
+        def read_comparison(dialog):
+            differences = dialog.findChild(QPlainTextEdit).toPlainText()
+            self.assertIn("0x0010   32767 → —", differences)
+            self.assertIn("0x003D   — → 812", differences)
+
+        with (patch("motorcan.parameter_page.QFileDialog.getOpenFileNames",
+                    return_value=([str(backup), str(workbook_path)], "")) as select,
+              patch.object(QDialog, "exec", new=read_comparison)):
+            ui.file_buttons[3].click()
+        select.assert_called_once()
         with patch("motorcan.parameter_page.QFileDialog.getOpenFileName", return_value=(str(workbook_path), "")):
-            ui.import_excel()
+            ui.file_buttons[1].click()
         self.assertEqual(self.window.session.tx, tx)
         self.assertEqual([row.parameter.index for row in ui.model.rows], [32, 48, 61])
         first = ui.model.rows[0]
@@ -1189,10 +1471,11 @@ class DesktopTests(unittest.TestCase):
             dialog.validate()
 
         QTimer.singleShot(0, fill_dialog)
-        ui.add_parameter()
+        ui.file_buttons[0].click()
         self.assertEqual(ui.model.rows[-1].parameter.index, 62)
         self.assertEqual(self.window.session.tx, tx)
-        ui.download_button.click()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            ui.download_button.click()
         self.wait(lambda: not ui.model.busy)
         self.assertEqual(ui.model.rows[-2].device, 812)
         self.assertEqual(ui.model.rows[-1].device, 100)
@@ -1264,7 +1547,8 @@ class DesktopTests(unittest.TestCase):
             for column in (READ_COLUMN, WRITE_COLUMN):
                 self.assertEqual(ui.model.data(ui.model.index(position, column)), "")
 
-        with patch.object(ui, "_submit") as submit:
+        with (patch.object(ui, "_submit") as submit,
+              patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)):
             ui.write_one(0)
             submit.assert_not_called()
             for action in (ui.write_all, ui.write_modified):
@@ -1398,6 +1682,83 @@ class DesktopTests(unittest.TestCase):
         self.assertIs(wave.store, store)
         self.assertEqual(store.snapshot(keys=[key])[key][0]["time"], first_sample)
 
+    def test_eeprom_layout_group_counts_and_status_colors_in_both_themes(self):
+        window = self.window
+        ui = window.parameters
+        window.tabs.setCurrentWidget(ui)
+        self.connect(capture=False)
+        self.assertEqual(ui.splitter.sizes()[0], 170)
+        self.assertGreaterEqual(ui.splitter.sizes()[2], 360)
+        self.assertTrue(ui.splitter.widget(1).isAncestorOf(ui.search))
+        self.assertTrue(ui.splitter.widget(1).isAncestorOf(ui.table))
+        self.assertEqual(ui.search.geometry().top(), ui.format.geometry().top())
+        self.assertLess(ui.search.geometry().bottom(), ui.table.geometry().top())
+        header = ui.table.horizontalHeader()
+        self.assertEqual(header.sectionResizeMode(1), QHeaderView.ResizeMode.Interactive)
+        self.assertEqual(header.sectionResizeMode(8), QHeaderView.ResizeMode.Interactive)
+        width = header.sectionSize(1)
+        edge = QPoint(header.sectionViewportPosition(2) - 1, header.height() // 2)
+        QTest.mousePress(header.viewport(), Qt.MouseButton.LeftButton, pos=edge)
+        QTest.mouseMove(header.viewport(), edge + QPoint(18, 0), delay=20)
+        QTest.mouseRelease(header.viewport(), Qt.MouseButton.LeftButton, pos=edge + QPoint(18, 0))
+        self.assertGreater(header.sectionSize(1), width)
+        self.assertEqual([(ui.group_list.topLevelItem(i).text(0), ui.group_list.topLevelItem(i).text(1))
+                          for i in range(3)], [("全部分组", "3"), ("边界测试", "2"), ("范围测试", "1")])
+        self.assertIn(ui.group_list.visualItemRect(ui.group_list.topLevelItem(0)).height(), range(26, 31))
+        handle = ui.splitter.handle(1)
+        start = handle.rect().center()
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(handle, start + type(start)(20, 0), delay=20)
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=start)
+        self.assertGreater(ui.splitter.sizes()[0], 170)
+        ui.group_list.setCurrentItem(ui.group_list.topLevelItem(2))
+        self.assertEqual(ui.proxy.rowCount(), 1)
+        ui.table.setCurrentIndex(ui.proxy.index(0, 1))
+        self.assertEqual(ui.detail_fields[0].text(), ui.model.rows[2].parameter.name)
+        self.assertEqual(ui.detail_fields[3].text(), "范围测试")
+        self.assertEqual(ui.detail_fields[9].text(), "否")
+        self.assertEqual([label.text() for label in ui.detail_values], ["—", "500"])
+        self.assertEqual(ui.read_selected.geometry().top(), ui.single.geometry().top())
+        self.assertTrue(ui.read_selected.isEnabled() and ui.single.isEnabled())
+        self.assertFalse(ui.restore.isEnabled())
+
+        write = ui.model.index(2, WRITE_COLUMN)
+        read = ui.model.index(2, READ_COLUMN)
+        status = ui.model.index(2, STATUS_COLUMN)
+        alignment = Qt.ItemDataRole.TextAlignmentRole
+        self.assertEqual(ui.model.data(status, alignment), Qt.AlignmentFlag.AlignCenter)
+        self.assertTrue(ui.model.data(read, alignment) & Qt.AlignmentFlag.AlignRight)
+        self.assertTrue(ui.model.data(ui.model.index(2, 1), alignment) & Qt.AlignmentFlag.AlignLeft)
+        foreground, background = Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.BackgroundRole
+        for theme, target in (("light", 510), ("dark", 520)):
+            window.theme_box.setCurrentIndex(window.theme_box.findData(theme))
+            colors = UI_THEMES[theme]
+            self.assertEqual(ui.table.verticalScrollBar().sizeHint().width(), 14)
+            self.assertEqual(ui.table.horizontalScrollBar().sizeHint().height(), 14)
+            self.assertTrue(ui.model.setData(write, str(target)))
+            self.assertEqual(ui.model.data(write, background), QColor(colors["warning_bg"]))
+            self.assertIsNone(ui.model.data(read, background))
+            with patch.object(window, "_enqueue", return_value=True):
+                ui.single.click()
+            ui.event_update(("pending", 48))
+            self.assertEqual(ui.model.data(status), "正在写入")
+            self.assertEqual(ui.model.data(status, foreground), QColor(colors["focus"]))
+            ui.event_update(("result", 48, target, True, 1, 1, ""))
+            ui.event_update(("finished", 1, 1, 0, None))
+            self.assertEqual(ui.model.data(status), "写入成功")
+            self.assertEqual(ui.model.data(status, foreground), QColor(colors["success"]))
+            self.assertFalse(ui.model.setData(write, "1001"))
+            self.assertEqual(ui.model.data(status, background), QColor(colors["error_bg"]))
+            self.assertTrue(ui.model.setData(write, "500"))
+            with patch.object(window, "_enqueue", return_value=True):
+                ui.read_selected.click()
+            ui.event_update(("pending", 48))
+            self.assertEqual(ui.model.data(status), "正在读取")
+            ui.event_update(("failed", 48, "等待设备应答超时", False, None, None, 1))
+            ui.event_update(("finished", 1, 1, 1, (48, "等待设备应答超时")))
+            self.assertEqual(ui.model.data(status), "读取失败")
+            self.assertEqual(ui.model.data(status, foreground), QColor(colors["error"]))
+
     def test_eeprom_ui_boundary_order_and_faults(self):
         self.connect()
         ui = self.window.parameters
@@ -1407,10 +1768,21 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual([ui.proxy.data(ui.proxy.index(i, 0)) for i in range(3)], ["32", "16", "48"])
         self.assertEqual(ui.model.HEADERS[WRITE_COLUMN:], ("待写入值", "读取值", "单位", "状态", "存储", "参数说明"))
         self.assertEqual([ui.model.data(ui.model.index(i, 7)) for i in range(3)], ["是", "是", "否"])
-        add = ui.file_buttons[0]
-        self.assertEqual(ui.read_button.geometry().top(), add.geometry().top())
-        self.assertLess(ui.read_button.geometry().right(), ui.download_button.geometry().left())
-        self.assertLess(add.geometry().left() - ui.download_button.geometry().right(), 12)
+        top = (ui.read_button, ui.modified_button, ui.download_button)
+        files = ui.file_buttons[:3]
+        compare = ui.file_buttons[3]
+        actions = ui.read_button.parentWidget()
+        self.assertEqual(actions.title(), "操作按钮")
+        self.assertTrue(ui.splitter.widget(2).isAncestorOf(actions))
+        for row in (top, files):
+            self.assertEqual({button.geometry().top() for button in row}, {row[0].geometry().top()})
+            self.assertTrue(all(left.geometry().right() < right.geometry().left() for left, right in zip(row, row[1:])))
+        self.assertLess(top[0].geometry().bottom(), files[0].geometry().top())
+        self.assertLess(files[0].geometry().bottom(), compare.geometry().top())
+        self.assertEqual(compare.geometry().left(), top[0].geometry().left())
+        self.assertEqual(compare.geometry().right(), top[2].geometry().right())
+        self.assertEqual({button.height() for button in (*top, *files, compare)}, {top[0].height()})
+        self.assertTrue(all(button.width() >= button.minimumSizeHint().width() for button in (*top, *files, compare)))
         self.assertIn("控制器协议", ui.model.headerData(0, Qt.Orientation.Horizontal, Qt.ItemDataRole.ToolTipRole))
         ui.read_button.click()
         self.wait(lambda: not ui.model.busy)
@@ -1447,12 +1819,22 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(commands()[-1:], [(2, 32)])
         self.assertIn("读回一致", ui.status.text())
         self.assertTrue(ui.model.setData(ui.model.index(1, WRITE_COLUMN), "0"))
+        before = len(commands())
+        ui.modified_button.click()
+        self.wait(lambda: not ui.model.busy)
+        self.assertEqual(commands()[before:], [(2, 16)])
         ui.search.setText("范围测试")
         self.assertEqual(ui.proxy.rowCount(), 1)
         ui.search.clear()
         ui.group.setCurrentIndex(ui.group.findData("边界测试"))
         self.assertEqual(ui.proxy.rowCount(), 2)
-        ui.download_button.click()
+        tx = self.window.session.tx
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            ui.download_button.click()
+        self.assertFalse(ui.model.busy)
+        self.assertEqual(self.window.session.tx, tx)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            ui.download_button.click()
         self.wait(lambda: not ui.model.busy)
         self.assertEqual(ui.progress.value(), 3)
         self.assertEqual(rows[1].device, 0)
@@ -1461,7 +1843,18 @@ class DesktopTests(unittest.TestCase):
         ui.read_all()
         self.wait(lambda: not ui.model.busy)
         self.assertIn("超时", rows[0].error)
+        self.assertEqual(commands()[-3:], [(1, 32), (1, 16), (1, 48)])
+        self.assertEqual(ui.progress.value(), 3)
+        self.assertIn("成功 2 项，失败 1 项", ui.status.text())
         self.assertIn("索引 32", ui.status.text())
+        self.window.inject("error")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            ui.download_button.click()
+        self.wait(lambda: not ui.model.busy)
+        self.assertEqual(commands()[-3:], [(2, 32), (2, 16), (2, 48)])
+        self.assertIn("设备状态 5", rows[0].error)
+        self.assertEqual(ui.progress.value(), 3)
+        self.assertIn("成功 2 项，失败 1 项", ui.status.text())
         self.window.inject("error")
         ui.write_one(16)
         self.wait(lambda: not ui.model.busy)
@@ -1495,7 +1888,8 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(editor.text(), "1001")
         self.assertEqual((row.value, row.device, self.window.session.tx), (500, 500, tx))
         self.assertFalse(ui.single.isEnabled())
-        with patch.object(ui, "_submit") as submit:
+        with (patch.object(ui, "_submit") as submit,
+              patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)):
             ui.write_all()
             self.assertNotIn(key, [job.index for job in submit.call_args.args[0]])
         ui.write_one(key)
@@ -1504,7 +1898,8 @@ class DesktopTests(unittest.TestCase):
         editor.setText("500")
         QTest.keyClick(editor, Qt.Key.Key_Return)
         self.wait(lambda: self.window.session.tx == tx + 1 and not ui.model.busy)
-        self.assertEqual(ui.model.data(status), "一致")
+        self.assertEqual(ui.model.data(status), "写入成功")
+        self.wait(lambda: ui.model.data(status) == "一致")
         self.assertEqual(row.device, 500)
 
         transport = self.window.session.transport
@@ -1518,8 +1913,58 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(ui.model.setData(source, "550"))
         ui.write_one(key)
         self.wait(lambda: not ui.model.busy)
-        self.assertEqual(ui.model.data(status), "一致")
+        self.assertEqual(ui.model.data(status), "写入成功")
         self.assertEqual(row.device, 550)
+
+    def test_eeprom_initialization_keeps_written_setpoints_after_reading_reset_values(self):
+        ui = self.window.parameters
+        flag = load_parameters(CONFIG_DIR / "firmware-parameters.json")[0]
+        observer = replace(ui.model.rows[0].parameter, index=2, name="g_ObserverSel", minimum=0, maximum=10)
+        ui.apply((flag, observer))
+        self.connect(capture=False)
+        transport = self.window.session.transport
+        original_send = transport.send
+        flag_target = ui.model.index(0, WRITE_COLUMN)
+        flag_status = ui.model.index(0, STATUS_COLUMN)
+        observer_target = ui.model.index(1, WRITE_COLUMN)
+        self.assertTrue(ui.model.setData(observer_target, "3"))
+        ui.write_one(observer.index)
+        self.wait(lambda: not ui.model.busy)
+        self.assertIn("读回一致", ui.status.text())
+        self.assertFalse(ui.model.rows[1].edited)
+
+        def complete_initialization(frame):
+            original_send(frame)
+            if frame.data[:6] == bytes.fromhex("020000000b35"):
+                due, _ = transport.replies.pop()
+                transport.values.update({flag.index: 12345, observer.index: 0})
+                reply = Reply(2, flag.index, 12345, 12345, 0)
+                transport.replies.append((due, transport.codec.response_payload(reply)))
+
+        self.assertTrue(ui.model.setData(flag_target, "13579"))
+        with patch.object(transport, "send", side_effect=complete_initialization):
+            ui.write_one(flag.index)
+            self.wait(lambda: not ui.model.busy)
+        self.assertEqual(ui.status.text(), "初始化成功")
+        self.assertEqual(ui.model.data(flag_status), "初始化成功")
+        self.assertEqual(ui.model.data(flag_target), "12345")
+        ui.read_all()
+        self.wait(lambda: not ui.model.busy)
+        self.assertEqual(ui.model.data(observer_target), "3")
+        self.assertEqual(ui.model.data(ui.model.index(1, READ_COLUMN)), "0")
+        self.assertEqual(ui.model.data(ui.model.index(1, STATUS_COLUMN)), "待写入")
+
+        clock = [0.0]
+        engine = self.window.session.eeprom
+        with patch.object(engine, "clock", new=lambda: clock[0]):
+            self.assertTrue(ui.model.setData(flag_target, "13579"))
+            self.window.inject("timeout")
+            ui.write_one(flag.index)
+            self.wait(lambda: ui.model.data(flag_status) == "正在写入")
+            clock[0] = 60.0
+            self.wait(lambda: not ui.model.busy)
+        self.assertEqual(ui.model.data(flag_status), "EEP 初始化超时")
+        self.assertEqual(ui.status.text(), "EEP 初始化超时")
 
     def test_read_all_continues_after_eeprom_mismatch(self):
         self.connect()
@@ -1562,15 +2007,72 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(history.data(history.index(0, 6)), "3")
         self.assertIn("时间戳", model.headers)
         self.assertIn("频率 (Hz)", model.headers)
-        for column in (0, 2, 4):
+        for column in (0, 2, 3, 8):
             self.assertEqual(model.data(model.index(0, column), Qt.ItemDataRole.TextAlignmentRole),
                              Qt.AlignmentFlag.AlignCenter)
+        self.assertTrue(model.data(model.index(0, 4), Qt.ItemDataRole.TextAlignmentRole) & Qt.AlignmentFlag.AlignLeft)
+        self.assertTrue(model.data(model.index(0, 5), Qt.ItemDataRole.TextAlignmentRole) & Qt.AlignmentFlag.AlignRight)
         monitor.table.selectRow(0)
         before = model.rows[0].count
         self.wait(lambda: model.rows[0].count > before)
         self.assertEqual(model.rowCount(), 6)
         self.assertTrue(monitor.table.selectionModel().isRowSelected(0, model.index(-1, -1)))
         self.assertGreater(model.rows[0].period_ms, 0)
+
+    def test_monitor_pause_and_clear_leave_receive_recording_and_eeprom_running(self):
+        self.connect()
+        monitor = self.window.monitor
+        self.window.tabs.setCurrentWidget(monitor)
+        self.wait(lambda: monitor.model.rowCount() >= 5)
+        self.wait(lambda: self.window.wave.store.end_time() is not None)
+        monitor.table.selectRow(0)
+        monitor.trace_record.click()
+        self.wait(lambda: "trace" in self.window.session.recorders)
+        monitor.monitor_toggle.click()
+        preview, frozen = monitor.preview_value.text(), monitor.model.rows
+        rx = self.window.session.rx
+        before = self.window.wave.store.end_time()
+        self.window.parameters.read_all()
+        self.wait(lambda: not self.window.parameters.model.busy and self.window.session.rx > rx + 40)
+        self.assertGreater(self.window.wave.store.end_time(), before)
+        self.assertEqual(self.window.parameters.model.rows[0].device, 0)
+        self.assertIs(monitor.model.rows, frozen)
+        self.assertEqual(monitor.preview_value.text(), preview)
+        monitor.clear_button.click()
+        self.assertEqual(monitor.model.rowCount(), 0)
+        self.assertGreater(self.window.session.rx, rx)
+        self.assertTrue(monitor.trace_record.isChecked())
+        monitor.monitor_toggle.click()
+        self.wait(lambda: monitor.model.rowCount() >= 5)
+        monitor.trace_record.click()
+        self.wait(lambda: not self.window.session.draining and "trace" not in self.window.session.recorders)
+        with self.window.recording_paths["trace"].open(encoding="utf-8-sig") as recording:
+            self.assertGreater(sum(1 for _ in csv.reader(recording)), 40)
+
+    def test_monitor_byte_changes_and_selected_history_frame(self):
+        monitor = self.window.monitor
+        self.window.tabs.setCurrentWidget(monitor)
+        frames = (Frame(1, 0x123, False, 3, bytes.fromhex("6D 37 F4")),
+                  Frame(2, 0x123, False, 4, bytes.fromhex("6E 37 F5 01")),
+                  Frame(3, 0x123, False, 2, bytes.fromhex("6E 37")),
+                  Frame(4, 0x124, False, 2, bytes.fromhex("6E 37")))
+        rows = tuple(monitor.sequence_rows(frames))
+        self.assertEqual([row.changed for row in rows], [(), (0, 2, 3), (), ()])
+        monitor.view_mode.setCurrentIndex(1)
+        monitor.apply((), rows[:2])
+        monitor.table.selectRow(1)
+        data = monitor.model.index(1, 4)
+        self.assertIsNone(monitor.model.data(data, Qt.ItemDataRole.BackgroundRole))
+        self.assertIn("0, 2, 3", monitor.model.data(data, Qt.ItemDataRole.ToolTipRole))
+        self.assertIn("6E 37 F5 01", monitor.preview_bytes.text())
+        self.assertIn(str(int.from_bytes(frames[1].data[:2], "big", signed=True)), monitor.preview_pairs[0].text())
+        monitor.preview_mode.setCurrentIndex(2)
+        self.assertIn(str(int.from_bytes(frames[1].data[:2], "little", signed=True)), monitor.preview_pairs[0].text())
+        monitor.apply((), rows[1:])
+        self.assertIs(monitor.model.rows[monitor.table.currentIndex().row()].frame, frames[1])
+        monitor.id_filter.setText("124")
+        self.assertEqual(monitor.model.rowCount(), 1)
+        self.assertIs(monitor.model.rows[0].frame, frames[3])
 
     def test_monitor_resize_gives_extra_transmit_width_to_comment(self):
         monitor = self.window.monitor
@@ -1583,10 +2085,11 @@ class DesktopTests(unittest.TestCase):
         data_width = table.columnWidth(3)
         comment_width = table.columnWidth(6)
         receive_and_send_heights = monitor.split.sizes()
-        self.assertGreaterEqual(data_width, table.fontMetrics().horizontalAdvance("FF FF FF FF FF FF FF FF"))
-        self.assertLess(data_width, table.fontMetrics().horizontalAdvance(table.item(0, 3).text()) + 65)
-        for column in (0, 1, 3):
+        payload_width = QFontMetrics(table.item(0, 3).font()).horizontalAdvance(table.item(0, 3).text())
+        self.assertTrue(payload_width <= data_width < payload_width + 65)
+        for column in (0, 1, 2):
             self.assertEqual(table.item(0, column).textAlignment(), Qt.AlignmentFlag.AlignCenter)
+        self.assertTrue(table.item(0, 3).textAlignment() & Qt.AlignmentFlag.AlignLeft)
         self.assertTrue(table.item(0, 6).textAlignment() & Qt.AlignmentFlag.AlignLeft)
         self.window.resize(1300, 820)
         APPLICATION.processEvents()

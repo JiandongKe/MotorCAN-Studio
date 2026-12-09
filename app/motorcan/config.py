@@ -12,6 +12,7 @@ from .wire import (DLC, EEPROM_READ, EEPROM_REQUEST, EEPROM_RESPONSE, EEPROM_WRI
 
 INT16_MIN = -32768
 INT16_MAX = 32767
+MAX_PLOT_GROUPS = 3
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs"
 
@@ -113,6 +114,11 @@ class Signal:
     dlc: int | None = None
     plot: int = 1
 
+    def __post_init__(self):
+        plot = integer(self.plot, 1, 32, "plot")
+        if plot > MAX_PLOT_GROUPS:
+            object.__setattr__(self, "plot", MAX_PLOT_GROUPS)
+
     @classmethod
     def parse(cls, item):
         if item["type"] != "int16":
@@ -132,7 +138,7 @@ class Signal:
                    can_id(item["can_id"], extended), offset, "int16",
                    byte_order(item["byte_order"]), string(item["unit"], "unit", True),
                    float(scale), boolean(item["visible"], "visible"), color, extended,
-                   dlc, min(integer(item.get("plot", 1), 1, 32, "plot"), 4))
+                   dlc, item.get("plot", 1))
 
 
 @dataclass(frozen=True)

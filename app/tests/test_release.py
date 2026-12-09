@@ -187,7 +187,15 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(tuple(reader.fieldnames), WAVE_HEADER)
                 rows = list(reader)
             self.assertTrue(all(not row["raw_int16"] for row in rows if row["missing"] == "1"))
+            self.assertTrue(all(row["plot"] == "1" for row in rows))
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=WAVE_HEADER)
+                writer.writeheader()
+                for row in rows:
+                    row["plot"] = "4"
+                    writer.writerow(row)
             replay_signals, replay = load_wave(path)
+            self.assertTrue(all(signal.plot == 3 for signal in replay_signals))
             self.assertEqual([(s.id, s.name, s.scale) for s in replay_signals], [(s.id, s.name, s.scale) for s in signals])
             np.testing.assert_array_equal(replay.snapshot()["ch04"]["missing"], snapshot["ch04"]["missing"])
         data = snapshot["ch04"]
@@ -198,15 +206,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertAlmostEqual(result.spectrum.harmonics[0].frequency, 10, delta=0.025)
         self.assertAlmostEqual(result.spectrum.harmonics[0].amplitude, 12, delta=0.04)
 
-    def test_jitter_and_untrusted_source_dont_produce_quantitative_fft(self):
+    def test_receiver_timestamps_only_support_estimates_if_intervals_are_stable(self):
         normal = np.arange(1024) / 4000
         times = normal + np.sin(np.arange(1024) * 0.8) * 0.00011
         values = np.sin(2 * np.pi * 1200 * times)
         self.assertIsNone(measure(times, values, None, "hann").spectrum)
-        result = measure(normal, values, None, "hann", trusted=False)
-        self.assertIsNone(result.spectrum)
-        self.assertIsNone(result.frequency)
-        self.assertIsNotNone(result.rms)
+        rejected = measure(times, values, None, "hann", trusted=False)
+        self.assertIsNone(rejected.spectrum)
+        self.assertIsNone(rejected.frequency)
+        self.assertIsNotNone(rejected.rms)
+        result = measure(normal, np.sin(2 * np.pi * 100 * normal), window="hann", trusted=False)
+        self.assertAlmostEqual(result.frequency, 100, delta=0.1)
+        self.assertIsNotNone(result.spectrum)
 
     def test_reserved_tx_only_and_eeprom_cancellation(self):
         session = self.session()

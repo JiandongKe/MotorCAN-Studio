@@ -2,6 +2,7 @@
 
 import argparse
 import binascii
+from dataclasses import dataclass
 from pathlib import Path
 import sys
 from time import monotonic
@@ -17,6 +18,7 @@ from motorcan.wire import (
 
 APP_START = 0x00120000
 APP_END = 0x00140000
+TARGET_CHIP = "TMS320F280039C"
 PROGRAM_GRANULE = 16
 DATA_BYTES = 4
 
@@ -180,30 +182,58 @@ class BootRestartError(RuntimeError):
     """Flash was committed and verified, but the reset acknowledgment was not received."""
 
 
-def flash_image(transport, image, checksum, wait, *, report=_report_cli):
+@dataclass(frozen=True, slots=True)
+class FlashProgress:
+    message: str
+    stage: int | None = None
+    sent: int | None = None
+    total: int | None = None
+    crc: int | None = None
+    tone: str = "text"
+    log: bool = True
+
+
+def flash_image(transport, image, checksum, wait, *, report=_report_cli, update=None):
+    # 界面只消费协议节点和已确认字节数，CLI 继续使用原来的文本进度。
+    def publish(message, percent=None, **fields):
+        if report is not None:
+            report(message, percent)
+        if update is not None:
+            update(FlashProgress(message, **fields))
+
     try:
-        wait_for_bootloader(transport, wait, report=report)
+        wait_for_bootloader(transport, wait, report=lambda message, percent: publish(
+            message, percent, stage=2, tone="warning" if message.startswith("已发送") else "text"))
     except Exception as error:
         raise BootloaderDiscoveryError(f"{str(error).rstrip('。')}。本次未发送应用区擦除命令。") from error
-    report("Bootloader 已连接，正在准备 Flash 应用区。", None)
+    publish("Bootloader 已连接，正在准备 Flash 应用区。", stage=3, tone="success")
     exchange(transport, BEGIN, 0, len(image), timeout=30.0)
     progress = 0
-    report("擦除已应答，正在传输应用镜像。", 10)
-    for sequence, offset in enumerate(range(0, len(image), DATA_BYTES)):
-        end = offset + DATA_BYTES
-        accepted = exchange(transport, DATA, sequence, image[offset:end])
-        if accepted != end:
-            raise RuntimeError(f"DATA 序号 {sequence} 的累计接收量为 {accepted}，预期 {end}")
-        percent = end * 100 // len(image)
-        if percent >= progress + 5 or end == len(image):
-            progress = percent
-            report(f"已传输 {end}/{len(image)} 字节（{percent}%）", 10 + percent * 75 // 100)
+    sent = 0
+    publish("Flash 应用区准备完成，开始传输应用镜像。", 10, stage=4, sent=0, total=len(image), tone="success")
+    try:
+        for sequence, offset in enumerate(range(0, len(image), DATA_BYTES)):
+            end = offset + DATA_BYTES
+            accepted = exchange(transport, DATA, sequence, image[offset:end])
+            if accepted != end:
+                raise RuntimeError(f"DATA 序号 {sequence} 的累计接收量为 {accepted}，预期 {end}")
+            sent = end
+            percent = sent * 100 // len(image)
+            if percent >= progress + 5 or sent == len(image):
+                progress = percent
+                publish(f"已传输 {sent}/{len(image)} 字节（{percent}%）", 10 + percent * 75 // 100,
+                        sent=sent, log=False)
+    except Exception:
+        if update is not None:
+            update(FlashProgress("镜像传输未完成。", sent=sent, log=False))
+        raise
 
-    report("正在校验 Flash CRC32 并提交镜像。", 90)
+    publish("镜像传输完成，正在校验 Flash CRC32 并提交镜像。", 90, stage=5)
     verified = exchange(transport, FINISH, len(image) // DATA_BYTES, checksum, timeout=15.0)
     if verified != checksum:
         raise RuntimeError(f"设备返回的 CRC32 为 0x{verified:08X}，预期 0x{checksum:08X}")
-    report("镜像提交已应答，正在请求重启。", 97)
+    publish(f"Flash CRC32 校验通过：0x{verified:08X}。", 97, stage=6, crc=verified, tone="success")
+    publish("镜像提交已应答，正在请求重启。", 97, stage=7, tone="success")
     try:
         exchange(transport, BOOT, 0, 0)
     except TimeoutError as error:
@@ -252,7 +282,7 @@ def main(argv=None):
             return 0
         if not args.confirm_isolated_stopped or args.bitrate != BOOT_BITRATE:
             raise ValueError("真实烧录需要确认匹配板卡、单节点隔离和停机禁能，并使用 500 kbit/s。设备身份无法自动验证。")
-        print(f"目标 TMS320F280039C / {args.channel} / {args.bitrate} bit/s / {args.hex}", flush=True)
+        print(f"目标 {TARGET_CHIP} / {args.channel} / {args.bitrate} bit/s / {args.hex}", flush=True)
         run_pcan(args, image, checksum)
         print("烧录完成，设备已确认重启命令。应用上线未验证。")
         return 0

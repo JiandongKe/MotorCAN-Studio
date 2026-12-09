@@ -23,9 +23,10 @@ try {
     $configData = (Join-Path $PSScriptRoot 'configs') + ':configs'
     $icon = Join-Path $PSScriptRoot 'installer\MotorCAN-Studio.ico'
     $iconData = $icon + ':installer'
+    $version = Join-Path $PSScriptRoot 'installer\version_info.txt'
     & $pythonExe -m PyInstaller --noconfirm --clean $mode --windowed --name MotorCAN-Studio `
         --workpath (Join-Path $BuildDirectory 'work') --specpath (Join-Path $BuildDirectory 'work') `
-        --distpath $BuildDirectory --add-data $configData --icon $icon --add-data $iconData `
+        --distpath $BuildDirectory --add-data $configData --icon $icon --add-data $iconData --version-file $version `
         --hidden-import can.interfaces.pcan --hidden-import can.interfaces.pcan.pcan (Join-Path $PSScriptRoot 'app.py')
     if ($LASTEXITCODE -ne 0) { throw 'EXE build failed.' }
 }

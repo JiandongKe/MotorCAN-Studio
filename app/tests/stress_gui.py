@@ -32,6 +32,9 @@ def main():
         window.wave.window.setCurrentIndex(4)
         window.simulated_rate = 350
         window.toggle_connection()
+        if args.fft:
+            window.wave.analysis.select(window.signals[0].id)
+            window.wave.analysis.fft.setChecked(True)
         maximum_gap = 0
         start = previous = monotonic()
         results = []
@@ -59,12 +62,6 @@ def main():
                 fft_ok = True
                 if args.fft:
                     wave = window.wave
-                    signal = window.signals[0]
-                    wave.analysis.select(signal.id)
-                    wave.analysis.fft.setChecked(True)
-                    right = wave.store.time_and_stats()[0] - wave.origin
-                    wave.analysis.fft_start.setText(f"{right - 10:.6f}")
-                    wave.analysis.fft_stop.setText(f"{right:.6f}")
                     wave.analysis.calculate.click()
                     deadline = monotonic() + 5
                     while not wave.analysis.calculate.isEnabled() and monotonic() < deadline:

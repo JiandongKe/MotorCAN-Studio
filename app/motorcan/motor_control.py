@@ -154,8 +154,8 @@ class MotorControlPanel(QGroupBox):
         self.stopping = False
         self.available = False
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(4)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(3)
         header = QHBoxLayout()
         header.addWidget(QLabel("电机控制", objectName="motorHeading"), 1)
         self.settings_button = QPushButton("设置")
@@ -168,6 +168,7 @@ class MotorControlPanel(QGroupBox):
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.setSpacing(4)
+        form.setVerticalSpacing(2)
         self.choices = {}
         for key, name in CATEGORIES.items():
             combo = QComboBox()
@@ -193,6 +194,7 @@ class MotorControlPanel(QGroupBox):
         actions.setSpacing(6)
         self.send_button = QPushButton("发送指令", objectName="motorSend")
         self.stop_button = QPushButton("立即停机", objectName="motorStop")
+        self.stop_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.send_button.setFixedHeight(32)
         self.stop_button.setFixedHeight(32)
         actions.addWidget(self.send_button, 1)
@@ -259,10 +261,9 @@ class MotorControlPanel(QGroupBox):
     def _stop(self):
         if not self.stop_button.isEnabled():
             return
-        self.choices["request"].setCurrentIndex(self.choices["request"].findData(0))
-        self.speed.setValue(0)
-        self.clear_fault.setChecked(False)
-        self._submit(MotorCommand(), immediate=True)
+        self._submit(MotorCommand(direction=int(self.reverse.isChecked()),
+                                  angle_source=self.choices["angle_source"].currentData() or 0,
+                                  sensor=self.choices["sensor"].currentData() or 0), immediate=True)
 
     def _submit(self, command, immediate=False):
         self.pending = next(self.tokens)
@@ -273,7 +274,7 @@ class MotorControlPanel(QGroupBox):
     def finished(self, token, success):
         if self.pending == token:
             self.pending = None
-            self.stopping = False
-            if success:
+            if success and not self.stopping:
                 self.clear_fault.setChecked(False)
+            self.stopping = False
             self._controls()

@@ -8,8 +8,8 @@ import math
 from itertools import count
 import re
 
-from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
+from PySide6.QtCore import QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
@@ -23,10 +23,25 @@ from .theme import FramedCheckBox, current_colors
 from .recording import LEGACY_TRACE_HEADER, TRACE_HEADER
 from .session import MonitorRow
 
+LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+CENTER = Qt.AlignmentFlag.AlignCenter
+RECEIVE_ALIGNMENT = (CENTER, CENTER, CENTER, CENTER, LEFT, RIGHT, RIGHT, RIGHT, CENTER)
+TRANSMIT_ALIGNMENT = (CENTER, CENTER, CENTER, LEFT, RIGHT, RIGHT, LEFT)
+
 
 class FrameModel(QAbstractTableModel):
     headers = ("CAN ID", "方向", "帧类型", "DLC", "Data", "间隔 (ms)", "计数", "频率 (Hz)", "时间戳")
     rows = ()
+    chronological = False
+
+    def __init__(self, table):
+        super().__init__(table)
+        table.ensurePolished()
+        self.byte_font = QFont(table.font())
+        self.byte_font.setFamilies(["Consolas", "Courier New"])
+        self.byte_font.setStyleHint(QFont.StyleHint.Monospace)
+        self.byte_font.setFixedPitch(True)
 
     def rowCount(self, parent=QModelIndex()):
         return len(self.rows) if not parent.isValid() else 0
@@ -39,6 +54,8 @@ class FrameModel(QAbstractTableModel):
             return None
         if role == Qt.ItemDataRole.DisplayRole:
             return self.headers[section]
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return RECEIVE_ALIGNMENT[section]
         if section == 5 and role == Qt.ItemDataRole.ToolTipRole:
             return "同组最近两帧的到达间隔"
 
@@ -46,35 +63,91 @@ class FrameModel(QAbstractTableModel):
         if not index.isValid():
             return None
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            return Qt.AlignmentFlag.AlignCenter
+            return RECEIVE_ALIGNMENT[index.column()]
         row = self.rows[index.row()]
         frame = row.frame
         if index.column() == 4:
-            if role == Qt.ItemDataRole.BackgroundRole and row.changed:
-                return QColor(current_colors()["warning_bg"])
+            if role == Qt.ItemDataRole.FontRole:
+                return self.byte_font
             if role == Qt.ItemDataRole.ToolTipRole and row.changed:
                 return "变化字节（从 0 开始） " + ", ".join(map(str, row.changed))
         if role != Qt.ItemDataRole.DisplayRole:
             return None
-        period = "—" if row.period_ms is None else f"{row.period_ms:.3f}"
-        return (
-            f"0x{frame.can_id:0{8 if frame.extended else 3}X}", frame.direction,
-            f"{'扩展' if frame.extended else '标准'} · {frame.kind}", frame.dlc,
-            frame.data.hex(" ").upper(), period, f"{row.count:,}",
-            f"{1000 / row.period_ms:.2f}" if row.period_ms else "—",
-            datetime.fromtimestamp(frame.timestamp).strftime("%H:%M:%S.%f")[:-3] if frame.timestamp else "—",
-        )[index.column()]
+        match index.column():
+            case 0:
+                return f"0x{frame.can_id:0{8 if frame.extended else 3}X}"
+            case 1:
+                return frame.direction
+            case 2:
+                return f"{'扩展' if frame.extended else '标准'} · {frame.kind}"
+            case 3:
+                return frame.dlc
+            case 4:
+                return frame.data.hex(" ").upper()
+            case 5:
+                return "—" if row.period_ms is None else f"{row.period_ms:.3f}"
+            case 6:
+                return f"{row.count:,}"
+            case 7:
+                return f"{1000 / row.period_ms:.2f}" if row.period_ms else "—"
+            case 8:
+                return datetime.fromtimestamp(frame.timestamp).strftime("%H:%M:%S.%f")[:-3] if frame.timestamp else "—"
 
     def apply(self, rows, chronological=False):
         ordered = tuple(rows) if chronological else tuple(sorted(rows, key=lambda row: row.key))
-        if len(ordered) == len(self.rows) and all(a.key == b.key for a, b in zip(ordered, self.rows)):
+        if not chronological and not self.chronological and len(ordered) == len(self.rows) and all(
+                a.key == b.key for a, b in zip(ordered, self.rows)):
+            previous = self.rows
             self.rows = ordered
-            if ordered:
-                self.dataChanged.emit(self.index(0, 0), self.index(len(ordered) - 1, len(self.headers) - 1))
-        else:
-            self.beginResetModel()
-            self.rows = ordered
-            self.endResetModel()
+            start = end = -1
+            column = 8
+            for index, (old, new) in enumerate(zip(previous, ordered)):
+                if old is new:
+                    continue
+                if end >= 0 and end + 1 != index:
+                    self.dataChanged.emit(self.index(start, column), self.index(end, 8))
+                    start, column = -1, 8
+                first = 3 if old.frame.dlc != new.frame.dlc else 4 if (
+                    old.frame.data != new.frame.data or old.changed != new.changed) else 5
+                if start < 0:
+                    start = index
+                end, column = index, min(column, first)
+            if end >= 0:
+                self.dataChanged.emit(self.index(start, column), self.index(end, 8))
+            return
+        if chronological and self.chronological and self.rows and ordered:
+            # 保留流水模式中仍在缓存里的行与选择，只移除滚出的历史并追加新帧。
+            overlap = next((index + 1 for index, row in enumerate(ordered) if row.frame is self.rows[-1].frame), 0)
+            expired = len(self.rows) - overlap
+            if overlap and expired >= 0 and all(a.frame is b.frame for a, b in zip(self.rows[expired:], ordered)):
+                if expired:
+                    self.beginRemoveRows(QModelIndex(), 0, expired - 1)
+                    self.rows = self.rows[expired:]
+                    self.endRemoveRows()
+                if len(ordered) > overlap:
+                    self.beginInsertRows(QModelIndex(), overlap, len(ordered) - 1)
+                    self.rows = ordered
+                    self.endInsertRows()
+                return
+
+        table = self.parent()
+        current = table.currentIndex()
+        selected = self.rows[current.row()] if current.isValid() else None
+        vertical = table.verticalScrollBar().value()
+        horizontal = table.horizontalScrollBar().value()
+        self.beginResetModel()
+        self.rows = ordered
+        self.chronological = chronological
+        self.endResetModel()
+        if selected is not None:
+            for index, row in enumerate(ordered):
+                if row.frame is selected.frame or (not chronological and row.key == selected.key):
+                    table.selectionModel().setCurrentIndex(self.index(index, current.column()),
+                                                           QItemSelectionModel.SelectionFlag.ClearAndSelect |
+                                                           QItemSelectionModel.SelectionFlag.Rows)
+                    break
+        table.verticalScrollBar().setValue(vertical)
+        table.horizontalScrollBar().setValue(horizontal)
 
 
 class FrameDataDelegate(QStyledItemDelegate):
@@ -89,7 +162,7 @@ class FrameDataDelegate(QStyledItemDelegate):
         cell.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, cell, painter, cell.widget)
         fields = [f"{byte:02X}" for byte in row.frame.data]
         metrics = cell.fontMetrics
-        left = cell.rect.x() + max(4, (cell.rect.width() - metrics.horizontalAdvance(" ".join(fields))) // 2)
+        left = cell.rect.x() + 4
         baseline = cell.rect.y() + (cell.rect.height() - metrics.height()) // 2 + metrics.ascent()
         painter.save()
         painter.setClipRect(cell.rect)
@@ -277,6 +350,7 @@ class MonitorPage(QWidget):
     transmit = Signal(str, object)
     recording = Signal(bool)
     view_changed = Signal()
+    clear_requested = Signal()
 
     @staticmethod
     def sequence_rows(frames):
@@ -308,12 +382,24 @@ class MonitorPage(QWidget):
         self.replay_timer.timeout.connect(self._replay_tick)
         self.replay_buffer = deque(maxlen=2000)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(5)
+        self.monitor_toggle = QPushButton(checkable=True, checked=True, objectName="primary")
+        self.monitor_toggle.toggled.connect(self._toggle_monitor)
+        self._toggle_monitor(True)
+        toolbar.addWidget(self.monitor_toggle)
+        self.clear_button = QPushButton("清空")
+        self.clear_button.clicked.connect(self._clear_display)
+        toolbar.addWidget(self.clear_button)
         self.view_mode = QComboBox()
         self.view_mode.addItems(["ID 聚合", "时间流水"])
         self.view_mode.currentIndexChanged.connect(self.view_changed)
         toolbar.addWidget(self.view_mode)
         self.id_filter = QLineEdit(placeholderText="CAN ID（十六进制）")
+        self.id_filter.setMinimumWidth(76)
+        self.id_filter.setMaximumWidth(200)
         self.id_filter.textChanged.connect(self._render)
         toolbar.addWidget(self.id_filter, 1)
         self.trace_record = QPushButton("记录报文", checkable=True)
@@ -332,25 +418,55 @@ class MonitorPage(QWidget):
                 self.preview_mode.addItem(f"{dtype} · {label}", (endian, signed))
         self.preview_mode.currentIndexChanged.connect(self._preview)
         toolbar.addWidget(self.preview_mode)
-        self.preview_value = QLabel("选择报文查看解析")
-        layout.addWidget(self.preview_value)
+        for control in (self.monitor_toggle, self.clear_button, self.view_mode, self.id_filter,
+                        self.trace_record, self.replay, self.end_replay, self.preview_mode):
+            control.setFixedHeight(32)
+        toolbar.addStretch()
         self.split = QSplitter(Qt.Orientation.Vertical)
+        self.split.setHandleWidth(6)
         self.split.setChildrenCollapsible(False)
         layout.addWidget(self.split, 1)
         self.table, self.model = self._history_table()
         self.table.selectionModel().currentChanged.connect(self._preview)
-        self.split.addWidget(self._pane("接收", "canReceiveRail", self.table))
+        receive = QGroupBox("接收报文", objectName="compactModule")
+        receive_layout = QVBoxLayout(receive)
+        receive_layout.setContentsMargins(6, 5, 6, 6)
+        receive_layout.setSpacing(4)
+        receive_layout.addWidget(self.table, 1)
+        preview = QWidget(objectName="monitorDecode")
+        preview_layout = QVBoxLayout(preview)
+        preview_layout.setContentsMargins(6, 4, 6, 4)
+        preview_layout.setSpacing(3)
+        metadata = QHBoxLayout()
+        self.preview_value = QLabel("选择报文查看解析", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.preview_bytes = QLabel(objectName="muted", textFormat=Qt.TextFormat.PlainText)
+        self.preview_bytes.setFont(self.model.byte_font)
+        metadata.addWidget(self.preview_value, 1)
+        metadata.addWidget(self.preview_bytes)
+        preview_layout.addLayout(metadata)
+        decoded = QHBoxLayout()
+        decoded.setSpacing(5)
+        self.preview_pairs = [QLabel(objectName="monitorWord") for _ in range(4)]
+        for pair in self.preview_pairs:
+            decoded.addWidget(pair, 1)
+            pair.hide()
+        preview_layout.addLayout(decoded)
+        receive_layout.addWidget(preview)
+        self.split.addWidget(receive)
 
         panes = QTabWidget(objectName="canTransmitTabs")
         command_page = QWidget()
         command_layout = QVBoxLayout(command_page)
-        command_layout.setContentsMargins(0, 4, 0, 0)
+        command_layout.setContentsMargins(6, 5, 6, 6)
+        command_layout.setSpacing(5)
         bar = QHBoxLayout()
+        bar.setSpacing(5)
         for name, title, action in (("new", "新增", lambda: self._edit(None)),
                                     ("edit", "编辑", self._edit_selected),
                                     ("delete", "删除", self._delete),
                                     ("once", "发送一次", self._send_once)):
-            button = QPushButton(title)
+            button = QPushButton(title, objectName="primary" if name == "once" else "")
+            button.setFixedHeight(32)
             button.clicked.connect(action)
             setattr(self, name, button)
             bar.addWidget(button)
@@ -359,7 +475,8 @@ class MonitorPage(QWidget):
         self.tx_table = QTableWidget(0, 7)
         self.tx_table.setHorizontalHeaderLabels(("CAN ID", "帧类型", "DLC", "Data", "周期 (ms)", "计数", "备注"))
         self._set_table_options(self.tx_table)
-        self.tx_table.horizontalHeaderItem(6).setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for column, alignment in enumerate(TRANSMIT_ALIGNMENT):
+            self.tx_table.horizontalHeaderItem(column).setTextAlignment(alignment)
         self.tx_table.currentCellChanged.connect(self._controls)
         self.tx_table.cellDoubleClicked.connect(lambda row, _column: self._edit_selected())
         shortcut = QShortcut(QKeySequence("Space"), self.tx_table)
@@ -369,10 +486,10 @@ class MonitorPage(QWidget):
         panes.addTab(command_page, "发送列表")
         self.history_table, self.history_model = self._history_table()
         panes.addTab(self.history_table, "发送记录")
-        self.split.addWidget(self._pane("发送", "canTransmitRail", panes))
+        self.split.addWidget(panes)
         self.split.setStretchFactor(0, 1)
         self.split.setStretchFactor(1, 1)
-        self.split.setSizes([300, 300])
+        self.split.setSizes([650, 350])
         self._controls()
 
     def showEvent(self, event):
@@ -380,24 +497,11 @@ class MonitorPage(QWidget):
         for table in (self.table, self.history_table):
             if table.viewport() in self.flex_columns:
                 continue
-            self._size_columns(table, ("0x1FFFFFFF", "RX", "扩展 · 远程", "8", self._max_data_text(table),
-                                       "1000.000", "999,999", "2000.00", "20:00:00.000"), stretch=4)
+            self._size_columns(table, ("0x1FFFFFFF", "RX", "扩展 · 远程", "8", "FF FF FF FF FF FF FF FF",
+                                       "1000.000", "999,999", "2000.00", "20:00:00.000"), stretch=4, data_column=4)
         if self.tx_table.viewport() not in self.flex_columns:
-            self._size_columns(self.tx_table, ("0x1FFFFFFF", "扩展 · 远程", "8", self._max_data_text(self.tx_table),
-                                               "  60000", "999,999", "备注"), stretch=6)
-
-    @staticmethod
-    def _pane(name, style, content):
-        pane = QWidget()
-        row = QHBoxLayout(pane)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        label = QLabel("\n".join(name), alignment=Qt.AlignmentFlag.AlignCenter, objectName=style)
-        label.setAccessibleName(name)
-        label.setFixedWidth(30)
-        row.addWidget(label)
-        row.addWidget(content, 1)
-        return pane
+            self._size_columns(self.tx_table, ("0x1FFFFFFF", "扩展 · 远程", "8", "FF FF FF FF FF FF FF FF",
+                                               "  60000", "999,999", "备注"), stretch=6, data_column=3)
 
     @staticmethod
     def _set_table_options(table):
@@ -405,27 +509,24 @@ class MonitorPage(QWidget):
         table.setHorizontalHeader(MonitorHeader(table))
         table.setWordWrap(False)
         table.verticalHeader().hide()
-        table.verticalHeader().setDefaultSectionSize(table.fontMetrics().height() + 8)
+        table.verticalHeader().setDefaultSectionSize(27)
         table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         table.setAlternatingRowColors(True)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
 
-    @staticmethod
-    def _max_data_text(table):
-        table.ensurePolished()
-        metrics = table.fontMetrics()
-        return max((" ".join([digit * 2] * 8) for digit in "0123456789ABCDEF"), key=metrics.horizontalAdvance)
-
-    def _size_columns(self, table, samples, *, stretch):
+    def _size_columns(self, table, samples, *, stretch, data_column):
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         table_metrics, header_metrics = table.fontMetrics(), header.fontMetrics()
         widths = []
         for column, sample in enumerate(samples):
             title = table.model().headerData(column, Qt.Orientation.Horizontal)
-            width = max(table_metrics.horizontalAdvance(sample), header_metrics.horizontalAdvance(title)) + 16
+            metrics = QFontMetrics(self.model.byte_font) if column == data_column else table_metrics
+            width = max(metrics.horizontalAdvance(sample), header_metrics.horizontalAdvance(title)) + 16
+            if table is not self.tx_table:
+                width = max(width, (85, 48, 88, 48, 0, 90, 88, 90, 120)[column])
             widths.append(width)
             if column != stretch:
                 table.setColumnWidth(column, width)
@@ -445,6 +546,8 @@ class MonitorPage(QWidget):
         table, flexible, minimum = self.flex_columns[viewport]
         reserved = sum(table.columnWidth(i) for i in range(table.model().columnCount()) if i != flexible)
         width = max(minimum, available - reserved)
+        if flexible == 4:
+            width = max(minimum, min(width, 280))
         if table.columnWidth(flexible) != width:
             table.setColumnWidth(flexible, width)
 
@@ -456,17 +559,34 @@ class MonitorPage(QWidget):
         table.setItemDelegateForColumn(4, FrameDataDelegate(table))
         return table, model
 
-    def apply(self, rows, frames=()):
-        self.live_rows, self.live_trace = tuple(rows), frames
+    def apply(self, rows, history=()):
+        self.live_rows, self.live_trace = tuple(rows), history
         if self.replay_frames is None:
+            self._render()
+
+    @property
+    def live_updates(self):
+        return self.monitor_toggle.isChecked() and self.replay_frames is None
+
+    def _toggle_monitor(self, enabled):
+        self.monitor_toggle.setText("停止监控" if enabled else "开始监控")
+        icon = QStyle.StandardPixmap.SP_MediaStop if enabled else QStyle.StandardPixmap.SP_MediaPlay
+        self.monitor_toggle.setIcon(self.style().standardIcon(icon))
+        self.view_changed.emit()
+
+    def _clear_display(self):
+        if self.replay_frames is None:
+            self.clear_requested.emit()
+            self.apply(())
+        else:
+            self.replay_buffer.clear()
             self._render()
 
     def _render(self, *_):
         needle = self.id_filter.text().strip().lower().removeprefix("0x")
         replay = self.replay_frames is not None
         chronological = replay or self.view_mode.currentIndex() == 1
-        source = self.replay_buffer if replay else self.live_trace
-        rows = self.sequence_rows(source) if chronological else self.live_rows
+        rows = self.sequence_rows(self.replay_buffer) if replay else self.live_trace if chronological else self.live_rows
         rows = tuple(row for row in rows if not needle or
                      needle in f"{row.frame.can_id:0{8 if row.frame.extended else 3}x}")
         self.model.apply((row for row in rows if chronological or row.frame.direction == "RX"), chronological)
@@ -477,15 +597,24 @@ class MonitorPage(QWidget):
         index = self.table.currentIndex()
         if not index.isValid() or index.row() >= len(self.model.rows):
             self.preview_value.setText("选择报文查看解析")
+            self.preview_bytes.clear()
+            for pair in self.preview_pairs:
+                pair.hide()
             return
         row = self.model.rows[index.row()]
         frame = row.frame
-        order, signed = self.preview_mode.currentData()
-        fields = [f"{index:02d}={int.from_bytes(frame.data[index:index + 2], order, signed=signed)}"
+        order, signed = self.preview_mode.currentData() or ("big", True)
+        fields = [f"Byte{index}–{index + 1}  {int.from_bytes(frame.data[index:index + 2], order, signed=signed)}"
                   for index in range(0, len(frame.data) - 1, 2)] if frame.valid_data else []
-        changed = " ".join(f"[{index}] {frame.data[index]:02X}" for index in row.changed)
-        self.preview_value.setText(("    ".join(fields) or "无完整 16 位字") +
-                                   (f"   ·   变化字节 {changed}" if changed else ""))
+        identifier = self.model.data(self.model.index(index.row(), 0))
+        changed = ", ".join(str(offset) for offset in row.changed if offset < 8)
+        self.preview_value.setText(f"报文解析 · {identifier} · {self.preview_mode.currentText()} · 变化字节 {changed or '—'}")
+        raw = [f"{byte:02X}" for byte in frame.data[:8]]
+        self.preview_bytes.setText("Byte0–7  " + " ".join(raw + ["--"] * (8 - len(raw))))
+        for offset, pair in enumerate(self.preview_pairs):
+            pair.setVisible(offset < len(fields))
+            if offset < len(fields):
+                pair.setText(fields[offset])
 
     def _choose_replay(self):
         path, _ = QFileDialog.getOpenFileName(self, "离线回放报文", self.file_directory, "CSV (*.csv)")
@@ -578,6 +707,7 @@ class MonitorPage(QWidget):
         self.replay_file = self.replay_frames = self.replay_pending = None
         self.end_replay.setEnabled(False)
         self._render()
+        self.view_changed.emit()
 
     def connection(self, online):
         self.online = online
@@ -587,7 +717,10 @@ class MonitorPage(QWidget):
     def update_transmit(self, counts, active):
         self.counts, self.active = counts, active if self.online else set()
         for row, (token, message) in enumerate(self.entries):
-            self.tx_table.item(row, 5).setText(f"{counts.get(token, 0):,}")
+            item = self.tx_table.item(row, 5)
+            count_text = f"{counts.get(token, 0):,}"
+            if item.text() != count_text:
+                item.setText(count_text)
             if message.period_ms:
                 check = self.tx_table.cellWidget(row, 4).findChild(FramedCheckBox)
                 with QSignalBlocker(check):
@@ -610,8 +743,9 @@ class MonitorPage(QWidget):
                   "" if message.period_ms else "0", "0", message.comment)
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter if column != 6 else
-                                  Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            item.setTextAlignment(TRANSMIT_ALIGNMENT[column])
+            if column == 3:
+                item.setFont(self.model.byte_font)
             self.tx_table.setItem(row, column, item)
         if message.period_ms:
             cell = QWidget()

@@ -72,10 +72,12 @@ class MotorControlTests(unittest.TestCase):
         session = self.session()
         session.enqueue("motor", (1, MotorCommand(request=6, speed=2000), False))
         session.eeprom.start([Job(1)])
-        session.enqueue("motor", (2, MotorCommand(request=6, speed=3000), True))
+        session.enqueue("motor", (2, MotorCommand(request=6, speed=3000, direction=1, angle_source=4,
+                                                 sensor=1, clear_fault=True), True))
         session._commands()
         frame, = session.transport.send.call_args.args
-        self.assertEqual(frame.data, bytes(8))
+        self.assertEqual((frame.can_id, frame.extended, frame.dlc, frame.data),
+                         (0x200, False, 8, bytes.fromhex("00 00 00 01 04 01 00 00")))
         self.assertEqual(session.transport.send.call_count, 1)
         self.assertEqual(session.events.get_nowait(), ("motor_finished", 2, True))
         session._commands()

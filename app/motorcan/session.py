@@ -2,6 +2,7 @@
 import math
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -9,11 +10,10 @@ from time import monotonic, time
 from zlib import crc32
 
 from can_flash import (
-    BOOT_BITRATE, BOOT_WAIT_SECONDS, BootloaderDiscoveryError, BootRestartError, flash_image, load_hex_image,
+    BOOT_BITRATE, BOOT_WAIT_SECONDS, BootloaderDiscoveryError, BootRestartError, FlashProgress, flash_image, load_hex_image,
 )
 
 from .eeprom import EepromQueue
-from .motor_command import MotorCommand
 from .protocol import EepromCodec, Frame, STEADY_IDS, STEADY_OFFSETS, WaveDecoder, validate_monitor_frame
 from .samples import SampleStore
 from .recording import CsvRecorder, TRACE_HEADER, WAVE_HEADER, trace_values, wave_values
@@ -57,6 +57,7 @@ class Session(Thread):
         self.lock = Lock()
         self.monitor_rows = OrderedDict()
         self.monitor_revision = self.rx = self.tx = self.errors = 0
+        self.monitor_start = 0
         self.last_error = ""
         self.driver_message = ""
         self.raw_cycles = {}
@@ -105,7 +106,19 @@ class Session(Thread):
 
     def recent_frames(self):
         with self.lock:
-            return tuple(self.raw)
+            return tuple(row.frame for row in self.raw)
+
+    def monitor_history(self):
+        with self.lock:
+            start = max(0, len(self.raw) - (self.rx + self.tx - self.monitor_start))
+            return tuple(islice(self.raw, start, None))
+
+    def clear_monitor(self):
+        # 只重置监控统计和可见历史，保留总线计数、记录和波形数据。
+        with self.lock:
+            self.monitor_start = self.rx + self.tx
+            self.monitor_rows.clear()
+            self.monitor_revision += 1
 
     def transmit_snapshot(self):
         with self.lock:
@@ -149,7 +162,6 @@ class Session(Thread):
         if trace is not None:
             trace.append((trace_values(frame),))
         with self.lock:
-            self.raw.append(frame)
             key = (*frame.key, frame.direction, frame.kind)
             previous = self.monitor_rows.pop(key, None)
             period = None
@@ -163,7 +175,9 @@ class Session(Thread):
             changed = () if previous is None else tuple(
                 index for index, value in enumerate(frame.data)
                 if index >= len(previous.frame.data) or previous.frame.data[index] != value)
-            self.monitor_rows[key] = MonitorRow(key, frame, count, period, changed)
+            row = MonitorRow(key, frame, count, period, changed)
+            self.monitor_rows[key] = row
+            self.raw.append(row)
             if len(self.monitor_rows) > MAX_MONITOR_IDS:
                 self.monitor_rows.popitem(last=False)
             self.monitor_revision += 1
@@ -196,7 +210,9 @@ class Session(Thread):
                 raise RuntimeError("PCAN 正在断开")
             if not immediate and (self.flash_pending.is_set() or self.eeprom.current is not None or self.eeprom.queue):
                 raise RuntimeError("EEPROM 或烧录事务进行中，电机指令未发送")
-            frames = (MotorCommand() if immediate else command).frames()
+            if immediate:
+                command = replace(command, request=0, speed=0, clear_fault=False)
+            frames = command.frames()
             if len(frames) == 2:
                 pulse, reset = frames
                 # 上次复位帧失败时，先补发低电平以重新建立上升沿。
@@ -329,9 +345,11 @@ class Session(Thread):
 
     def _commands(self):
         for _ in range(32):
-            if self.stop_requested.is_set() or self.events.qsize() >= EVENT_SOFT_LIMIT:
+            if self.stop_requested.is_set():
                 return
             self._poll_motor()
+            if self.events.qsize() >= EVENT_SOFT_LIMIT:
+                return
             try:
                 command, data = self.commands.get_nowait()
             except Empty:
@@ -418,7 +436,7 @@ class Session(Thread):
             self.raw_cycles.clear()
         self._publish_wave(self.wave_sequence.flush(force=True))
         self.wave_sequence.reset()
-        self.emit("flash_progress", "正在校验 HEX 文件。", None)
+        self.emit("flash_progress", FlashProgress("正在校验 HEX 文件。", stage=0))
         try:
             if simulated:
                 image = load_hex_image(Path(filename))
@@ -427,16 +445,19 @@ class Session(Thread):
                 if not isinstance(filename, tuple):
                     raise ValueError("真实烧录缺少单节点及停机确认")
                 _, image, checksum = filename
-            self.emit("flash_progress", "目标确认完成。" if not simulated else "目标确认：本地模拟。", 2)
+            self.emit("flash_progress", FlashProgress("HEX 校验通过。", stage=1, total=len(image), tone="success"))
+            self.emit("flash_progress", FlashProgress("目标确认：本地模拟。" if simulated else "目标确认完成。",
+                                                      tone="success"))
             transport = BootSimulator() if simulated else self.transport
             try:
                 flash_image(transport, image, checksum, BOOT_WAIT_SECONDS,
-                            report=lambda message, percent: self.emit("flash_progress", message, percent))
+                            report=None, update=lambda progress: self.emit("flash_progress", progress))
             except BootRestartError:
                 if simulated:
                     raise
+                self.emit("flash_progress", FlashProgress("未收到重启应答，继续确认应用通讯。", tone="warning"))
             if not simulated:
-                self.emit("flash_progress", "镜像已校验，等待芯片重启并恢复应用通讯。", 98)
+                self.emit("flash_progress", FlashProgress("镜像已校验，等待芯片重启并恢复应用通讯。", stage=7))
                 if not self._wait_for_application():
                     raise RuntimeError("镜像已校验并提交，但重启后未收到应用帧。请检查 Flash 启动和 CAN 连接。")
         except BootloaderDiscoveryError as error:
@@ -453,7 +474,7 @@ class Session(Thread):
             self.emit("flash_finished", False, str(error))
         else:
             result = "模拟烧录完成，模拟 Bootloader 已确认重启" if simulated else "烧录完成，已收到重启后的应用帧"
-            self.emit("flash_finished", True, f"{result} · CRC32 0x{checksum:08X}")
+            self.emit("flash_finished", True, f"{result} · CRC32 0x{checksum:08X}", simulated)
 
     def run(self):
         transport = None

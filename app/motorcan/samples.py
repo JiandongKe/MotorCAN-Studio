@@ -18,9 +18,11 @@ class Ring:
         self.last_time = self.last_received = None
         self.valid_time = self.valid_index = None
         self.time_ordered = True
+        self.identity = object()
+        self.appended = 0
 
     def append(self, timestamp, raw, value, received=None, wall=None, sequence=-1, segment=0, missing=False):
-        if self.last_time is not None and timestamp < self.last_time:
+        if not isfinite(timestamp) or (self.last_time is not None and timestamp < self.last_time):
             self.time_ordered = False
         self.last_time = timestamp
         received = timestamp if received is None else received
@@ -33,6 +35,7 @@ class Ring:
                                   sequence, segment, missing)
         self.cursor = (self.cursor + 1) % len(self.data)
         self.count = min(self.count + 1, len(self.data))
+        self.appended += 1
         if missing:
             return
         self.last_received = received
@@ -40,11 +43,13 @@ class Ring:
         self.minimum = value if self.minimum is None else min(value, self.minimum)
         self.maximum = value if self.maximum is None else max(value, self.maximum)
 
-    def copy(self, cutoff, stop=None, *, display=False):
+    def _spans(self):
         if self.count < len(self.data):
-            spans = (self.data[:self.cursor],)
-        else:
-            spans = (self.data[self.cursor:], self.data[:self.cursor])
+            return (self.data[:self.cursor],)
+        return self.data[self.cursor:], self.data[:self.cursor]
+
+    def copy(self, cutoff, stop=None, *, display=False):
+        spans = self._spans()
         if cutoff is not None or stop is not None:
             if self.time_ordered:
                 spans = tuple(span[0 if cutoff is None else np.searchsorted(span["time"], cutoff):
@@ -64,6 +69,45 @@ class Ring:
             out["value"] = np.where(span["missing"], np.nan, span["value"])
             index += len(span)
         return view
+
+    def nearest(self, timestamp, left, right, preferred=None):
+        best = None
+        distance = (float("inf"), float("inf"))
+        ordinal = self.appended - self.count
+        for span in self._spans():
+            times = span["time"]
+            if self.time_ordered:
+                lo = int(np.searchsorted(times, left))
+                hi = int(np.searchsorted(times, right, side="right"))
+                at = min(hi, max(lo, int(np.searchsorted(times, timestamp))))
+                candidates = []
+                for index, step in ((at - 1, -1), (at, 1)):
+                    while lo <= index < hi and (span[index]["missing"] or not isfinite(span[index]["value"]) or
+                                                 not isfinite(times[index])):
+                        index += step
+                    if lo <= index < hi:
+                        candidates.append(index)
+                if preferred is not None and at < hi and times[at] == timestamp:
+                    end = min(hi, int(np.searchsorted(times, timestamp, side="right")))
+                    candidates.extend(index for index in range(at + 1, end)
+                                      if not span[index]["missing"] and isfinite(span[index]["value"]))
+            else:
+                # 离线或乱序数据仍按实际时戳取最近有效样点。
+                valid = ((times >= left) & (times <= right) & np.isfinite(times) &
+                         np.isfinite(span["value"]) & ~span["missing"])
+                if valid.any():
+                    delta = np.where(valid, np.abs(times - timestamp), np.inf)
+                    candidates = np.flatnonzero(delta == delta.min())
+                else:
+                    candidates = ()
+            for index in candidates:
+                stamp, value = float(times[index]), float(span[index]["value"])
+                score = abs(stamp - timestamp), abs(value - preferred) if preferred is not None else 0.0
+                if score < distance:
+                    best = stamp, value, (self.identity, ordinal + int(index))
+                    distance = score
+            ordinal += len(span)
+        return best
 
     def stats(self):
         return self.latest, self.minimum, self.maximum
@@ -129,6 +173,17 @@ class SampleStore:
         with self.lock:
             keys = self.rings if keys is None else keys
             return {key: self.rings[key].copy(cutoff, stop, display=display) for key in keys}
+
+    def nearest_sample(self, key, timestamp, left, right, preferred=None):
+        with self.lock:
+            ring = self.rings.get(key)
+            return ring.nearest(timestamp, left, right, preferred) if ring is not None else None
+
+    def samples_retained(self, key, identities):
+        with self.lock:
+            ring = self.rings.get(key)
+            return tuple(ring is not None and identity is ring.identity and
+                         ring.appended - ring.count <= ordinal < ring.appended for identity, ordinal in identities)
 
     def start_time(self):
         return self.time_bounds()[0]
